@@ -57,7 +57,7 @@ const {
 const { computeBonusTotals } = require("../bonusTotals");
 const { computeWeekSplit } = require("../weekSplit");
 const { computeNewRateFamily } = require("../w2PayRateNew");
-const { getBillingOvertimeLabel } = require("../billingOvertime");
+const { fetchBillingOvertimeLabel } = require("../billingOvertime");
 const {
   sanitizeCanadaDealSheetRow,
   isCanadaDealSheetRow,
@@ -346,7 +346,38 @@ function createFailedIdsByKind() {
     user: new Set(),
     par: new Set(),
     perm: new Set(),
+    // Placement-keyed lookups fetched after wave2. A failed call here used to leave the row with an
+    // empty value (TERMINATION_REASON / NEW_HIRE_DATE / SUBMISSION_DATE / OVERTIME = null), which
+    // the update diff then wrote as a change and the next good run reverted — see
+    // collectPlacementApiFailureKinds.
+    notes: new Set(),
+    term: new Set(),
+    overtime: new Set(),
   };
+}
+
+/**
+ * Failed placement-level lookups for one row (empty = safe to write).
+ *
+ * The edge in front of Nexus answers bursts with HTML 403s. Placement 1473391 on 2026-11-25: the
+ * termination-details call 403'd at 00:49 UTC, the row was built with TERMINATION_REASON = null,
+ * the update loop appended "Compliance -> null", and the next successful run at 13:46 appended
+ * "null -> Compliance" again. A lookup that failed is not "no data", so the row is skipped and
+ * retried on the next run instead of being written with a blank.
+ *
+ * @param {{placementId: *, overtimeId?: *, failedIdsByKind: ReturnType<typeof createFailedIdsByKind>}} args
+ * @returns {string[]}
+ */
+function collectPlacementApiFailureKinds({ placementId, overtimeId, failedIdsByKind }) {
+  const failedKinds = [];
+  const pidKey = placementId == null ? "" : String(placementId);
+  if (pidKey) {
+    if (failedIdsByKind.notes.has(pidKey)) failedKinds.push(`notes:${pidKey}`);
+    if (failedIdsByKind.term.has(pidKey)) failedKinds.push(`term:${pidKey}`);
+  }
+  const otKey = overtimeId == null ? "" : String(overtimeId).trim();
+  if (otKey && failedIdsByKind.overtime.has(otKey)) failedKinds.push(`overtime:${otKey}`);
+  return failedKinds;
 }
 
 /**
@@ -845,6 +876,7 @@ async function buildEnrichedRowsFromDealSheetCandidates(candidates, preloadedSub
       for (const { pid, items, error } of results) {
         if (error) {
           notesFailed++;
+          failedIdsByKind.notes.add(String(pid));
           logLine(
             `[enriched sync] WARN submittal-notes placement=${pid} failed: ${String(error.message || error).slice(0, 100)}`
           );
@@ -905,6 +937,7 @@ async function buildEnrichedRowsFromDealSheetCandidates(candidates, preloadedSub
             logLine(
               `[enriched sync] SKIP wave3 termination placement=${wave3PlacementIds[i]} due to error: ${String(e.message || e).slice(0, 100)}`
             );
+            failedIdsByKind.term.add(String(wave3PlacementIds[i]));
             wave3Responses.push({});
           }
         }
@@ -1041,6 +1074,18 @@ async function buildEnrichedRowsFromDealSheetCandidates(candidates, preloadedSub
     }
     const submittalPart = mapJobSubmittalToBq(submittalRow, jobObj);
 
+    const placementFailedKinds = collectPlacementApiFailureKinds({
+      placementId: submittalPart?.PLACEMENT_ID,
+      failedIdsByKind,
+    });
+    if (placementFailedKinds.length > 0) {
+      logLine(
+        `[enriched sync] SKIP candidate ds=${String(dealSheetId)} placement=${submittalPart?.PLACEMENT_ID ?? ""} due to failed APIs: ${placementFailedKinds.join(",")} (will retry next run)`
+      );
+      skippedDueToApiFailure++;
+      continue;
+    }
+
     const recruiterId = detail?.recruiter;
     const salesRepId = detail?.sales_rep;
     const recruiterUser = recruiterId == null || String(recruiterId).trim() === ""
@@ -1068,7 +1113,21 @@ async function buildEnrichedRowsFromDealSheetCandidates(candidates, preloadedSub
       ? null
       : submittalPart?.OVERTIME_ID ?? null;
     const hoursPart = mapDealSheetHoursDetailsToBq(hoursRow, clientStateNorm, healthOvertimeId);
-    const overtimeLabel = await getBillingOvertimeLabel(healthOvertimeId, accessToken);
+    const overtimeLookup = await fetchBillingOvertimeLabel(healthOvertimeId, accessToken);
+    if (overtimeLookup.failed) {
+      failedIdsByKind.overtime.add(String(healthOvertimeId).trim());
+      const overtimeFailedKinds = collectPlacementApiFailureKinds({
+        placementId: null,
+        overtimeId: healthOvertimeId,
+        failedIdsByKind,
+      });
+      logLine(
+        `[enriched sync] SKIP candidate ds=${String(dealSheetId)} placement=${submittalPart?.PLACEMENT_ID ?? ""} due to failed APIs: ${overtimeFailedKinds.join(",")} (will retry next run)`
+      );
+      skippedDueToApiFailure++;
+      continue;
+    }
+    const overtimeLabel = overtimeLookup.label;
     const revenuePart = mapDealSheetRevenueDetailsToBq(revenueRow);
     const hoursPartForRow = isCanadaRecruiter ? pickCanadaDealSheetHoursPart(hoursPart) : hoursPart;
     const bonusTotalsPart = isCanadaRecruiter
@@ -1284,6 +1343,7 @@ module.exports = {
   isAllowedSubmittalStatus,
   createFailedIdsByKind,
   collectCandidateApiFailureKinds,
+  collectPlacementApiFailureKinds,
   isEmbeddedClientGeoSufficient,
   isEmbeddedClientOfferingMspSufficient,
   embeddedClientOfferingsSkippable,
