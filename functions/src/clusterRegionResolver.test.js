@@ -168,7 +168,10 @@ test("health_system_cluster is the Cluster_Data copy, for Jan-May 2025 submissio
 
 test("Regional rows read client_alignment and client_logs_new and show the Regional type", () => {
   const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
-  assert.ok(sql.includes("`p.Cluster_Data.client_alignment`"));
+  // The report's Client Region tab, current rows only (fetchClientAlignment).
+  assert.ok(sql.includes("`p.d.client_alignment_enriched`"));
+  assert.ok(!sql.includes("`p.Cluster_Data.client_alignment`"));
+  assert.match(sql, /END_DATE IS NULL OR END_DATE >= CURRENT_DATE\(\)/);
   assert.ok(sql.includes("`p.Cluster_Data.client_logs_new`"));
   assert.match(sql, /c\.division_up = b\.offering_up/, "the block must match the placement's speciality");
   assert.match(sql, /IF\(p\.is_regional, 'Regional', p\.client_cluster_model_type\)/);
@@ -349,4 +352,17 @@ test("the fill reads the targets from a temp table, not a second inlined resolve
   assert.match(sql, /CREATE TEMP TABLE cluster_0 AS/);
   assert.match(sql, /CREATE TEMP TABLE resolved_0 AS\s+WITH\s+target_req/);
   assert.match(sql, /RECRUITER_TARGET = s\.recruiter_target/);
+});
+
+test("Regional-era Government clients come from the Client Region tab (DIVISION Government)", () => {
+  const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
+  // Only from the cutover, on the client lookup date, matched on client + state.
+  assert.match(sql, /gov_alignment AS \(/);
+  assert.match(sql, /c\.division_up = 'GOVERNMENT'/);
+  assert.match(sql, /b\.client_lookup_date >= DATE '2026-06-01'/);
+  // It makes the client Government for the recruiter as-of date and for the programme.
+  assert.match(sql, /OR ga\.DEAL_SHEET_ID IS NOT NULL AS client_gov_a/);
+  assert.match(sql, /WHEN ga\.DEAL_SHEET_ID IS NOT NULL THEN ga\.code/);
+  assert.match(sql, /WHEN ga\.DEAL_SHEET_ID IS NOT NULL THEN 'Government'/);
+  assert.ok(sql.includes(`'${CLIENT_CODE_SOURCE.GOVERNMENT_ALIGNMENT}'`));
 });

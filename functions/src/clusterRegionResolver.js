@@ -39,6 +39,11 @@
  *      log: pre-2025 -> the 2025-10-31 row, else the client's earliest row unless the client was
  *      added to the table later than the table began.
  *   CLUSTER_TYPE comes from (a) or (c); (b) has no type.
+ *   d. Regional era (that lookup date >= 2026-06-01): a client the Client Region tab
+ *      (rr_project_data.client_alignment_enriched, current rows) lists under DIVISION Government
+ *      for the placement's state is Government with that REGION_CODE, over (a)-(c). Additive:
+ *      new_cluster_model's Government clients stay Government. No per-placement dates (the tab's
+ *      are blank). Same rule as the report's governmentClientAlignment.js.
  *
  * Step 3 — Regional rows show REGION codes instead (isRegionalProgramRow):
  *   cynethealth recruiter, commercial (non-Government) client, not a post-cutover extension of an
@@ -92,7 +97,6 @@ const RECRUITER_SNAPSHOT_TABLE = "Cluster_Data.rec_cluster";
 const NEW_CLUSTER_MODEL_TABLE = "Cluster_Data.new_cluster_model";
 /** The report reads the Cluster_Data copy, not the rr_project_data one. */
 const HEALTH_SYSTEM_CLUSTER_TABLE = "Cluster_Data.health_system_cluster";
-const CLIENT_ALIGNMENT_TABLE = "Cluster_Data.client_alignment";
 const CLIENT_LOG_TABLE = "Cluster_Data.client_logs_new";
 const REGION_ALIGNMENT_TABLE = "Cluster_Data.Region_alignment";
 /** Step 4 sources, in the deal sheet dataset. */
@@ -185,6 +189,7 @@ const CLIENT_CODE_SOURCE = Object.freeze({
   CLIENT_LOG: "client_logs_new",
   CLIENT_ALIGNMENT: "client_alignment",
   REGION_BY_STATE: "client_alignment state + speciality",
+  GOVERNMENT_ALIGNMENT: "client_alignment_enriched Government (Regional era)",
   NO_MATCH: "no match",
 });
 
@@ -482,7 +487,8 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
   const recSnapFqn = clusterDataFqn(RECRUITER_SNAPSHOT_TABLE, projectId);
   const ncmFqn = clusterDataFqn(NEW_CLUSTER_MODEL_TABLE, projectId);
   const hscFqn = clusterDataFqn(HEALTH_SYSTEM_CLUSTER_TABLE, projectId);
-  const caFqn = clusterDataFqn(CLIENT_ALIGNMENT_TABLE, projectId);
+  // The report's Client Region tab (fetchClientAlignment): current rows only.
+  const caFqn = fqn(datasetId, CLIENT_ALIGNMENT_ENRICHED_TABLE_ID, projectId);
   const clogFqn = clusterDataFqn(CLIENT_LOG_TABLE, projectId);
   const raFqn = clusterDataFqn(REGION_ALIGNMENT_TABLE, projectId);
   const cut = `DATE '${REGIONAL_PROGRAMME_START_DATE}'`;
@@ -549,6 +555,30 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ${namePartsSql("s.region")} AS placement_region_parts
       FROM base b
       LEFT JOIN apc_states s ON s.state = TRIM(SPLIT(b.state_key, '/')[SAFE_OFFSET(0)])
+    ),
+    -- Client Region tab rows the report reads (fetchClientAlignment): ended rows are skipped.
+    ca_rows AS (
+      SELECT
+        UPPER(TRIM(CLIENT_NAME)) AS client_up,
+        ${stateListSql("STATE")} AS state_list,
+        UPPER(TRIM(IFNULL(DIVISION, ''))) AS division_up,
+        TRIM(REGION_CODE) AS region_code
+      FROM ${caFqn}
+      WHERE TRIM(IFNULL(CLIENT_NAME, '')) != '' AND TRIM(IFNULL(REGION_CODE, '')) != ''
+        AND (END_DATE IS NULL OR END_DATE >= CURRENT_DATE())
+    ),
+    -- Regional era (client lookup date >= cutover): a client the Client Region tab lists under
+    -- DIVISION Government for this state is a Government client (governmentClientAlignment.js in
+    -- the report). Additive: new_cluster_model's Government clients stay Government. Narrowest
+    -- state list, then lowest code, when several blocks cover the state.
+    gov_alignment AS (
+      SELECT b.DEAL_SHEET_ID,
+        ARRAY_AGG(c.region_code ORDER BY ARRAY_LENGTH(c.state_list), c.region_code LIMIT 1)[OFFSET(0)] AS code
+      FROM b2 b
+      JOIN ca_rows c
+        ON c.client_up = b.client_up AND b.state_key IN UNNEST(c.state_list) AND c.division_up = 'GOVERNMENT'
+      WHERE b.client_up != '' AND b.state_key != '' AND b.client_lookup_date >= ${cut}
+      GROUP BY 1
     ),
     ncm_rows AS (
       SELECT
@@ -660,10 +690,11 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
       SELECT
         b.DEAL_SHEET_ID,
         b.rec_email,
-        ${govTypeSql("ca.ctype")} OR ${govCodeSql("ca.code")} AS client_gov_a,
+        ${govTypeSql("ca.ctype")} OR ${govCodeSql("ca.code")} OR ga.DEAL_SHEET_ID IS NOT NULL AS client_gov_a,
         -- resolveAlignmentAsOfDate
         CASE
-          WHEN (${govTypeSql("ca.ctype")} OR ${govCodeSql("ca.code")}) AND b.sub IS NOT NULL THEN b.sub
+          WHEN (${govTypeSql("ca.ctype")} OR ${govCodeSql("ca.code")} OR ga.DEAL_SHEET_ID IS NOT NULL)
+            AND b.sub IS NOT NULL THEN b.sub
           WHEN b.is_ext AND b.post_june_ext THEN COALESCE(b.sub, b.ost, b.st)
           -- A contract started in the Regional era keeps the region it started on for every extension.
           WHEN b.is_ext AND b.ost >= ${cut} THEN b.ost
@@ -679,6 +710,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         END AS as_of_date
       FROM b2 b
       LEFT JOIN ca_out ca ON ca.DEAL_SHEET_ID = b.DEAL_SHEET_ID
+      LEFT JOIN gov_alignment ga ON ga.DEAL_SHEET_ID = b.DEAL_SHEET_ID
     ),
     ${recruiterLogPassSql("rl", "rec_req")},
     rec_resolved AS (
@@ -769,13 +801,20 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
     client_cluster AS (
       SELECT
         b.DEAL_SHEET_ID,
+        -- A Regional-era Government row wins, as the report overwrites with it last.
         CASE
+          WHEN ga.DEAL_SHEET_ID IS NOT NULL THEN ga.code
           WHEN ap.DEAL_SHEET_ID IS NOT NULL THEN ap.code
           WHEN hp.DEAL_SHEET_ID IS NOT NULL THEN hp.code
           ELSE cb.code
         END AS client_cluster,
-        IF(ap.DEAL_SHEET_ID IS NOT NULL, ap.ctype, cb.ctype) AS client_cluster_type,
         CASE
+          WHEN ga.DEAL_SHEET_ID IS NOT NULL THEN '${PROGRAMME.GOVERNMENT}'
+          WHEN ap.DEAL_SHEET_ID IS NOT NULL THEN ap.ctype
+          ELSE cb.ctype
+        END AS client_cluster_type,
+        CASE
+          WHEN ga.DEAL_SHEET_ID IS NOT NULL THEN '${CLIENT_CODE_SOURCE.GOVERNMENT_ALIGNMENT}'
           WHEN ap.DEAL_SHEET_ID IS NOT NULL THEN '${CLIENT_CODE_SOURCE.ALLIED_REGION}'
           WHEN hp.DEAL_SHEET_ID IS NOT NULL THEN '${CLIENT_CODE_SOURCE.HEALTH_SYSTEM_CLUSTER}'
           WHEN cb.code IS NOT NULL THEN CONCAT('${CLIENT_CODE_SOURCE.NEW_CLUSTER_MODEL} (', cb.matched_on, ')')
@@ -786,15 +825,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
       LEFT JOIN cb_out cb ON cb.DEAL_SHEET_ID = b.DEAL_SHEET_ID
       LEFT JOIN allied_pick ap ON ap.DEAL_SHEET_ID = b.DEAL_SHEET_ID
       LEFT JOIN hsc_pick hp ON hp.DEAL_SHEET_ID = b.DEAL_SHEET_ID
-    ),
-    ca_rows AS (
-      SELECT
-        UPPER(TRIM(CLIENT_NAME)) AS client_up,
-        ${stateListSql("STATE")} AS state_list,
-        UPPER(TRIM(IFNULL(DIVISION, ''))) AS division_up,
-        TRIM(REGION_CODE) AS region_code
-      FROM ${caFqn}
-      WHERE TRIM(IFNULL(CLIENT_NAME, '')) != '' AND TRIM(IFNULL(REGION_CODE, '')) != ''
+      LEFT JOIN gov_alignment ga ON ga.DEAL_SHEET_ID = b.DEAL_SHEET_ID
     ),
     region_own AS (
       SELECT b.DEAL_SHEET_ID, MIN(c.region_code) AS code
