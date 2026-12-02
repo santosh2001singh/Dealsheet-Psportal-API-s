@@ -192,6 +192,7 @@ const {
 } = require("./ownershipChangeLogRules");
 const { fetchDepartmentEmployeesByNames, resolveActiveOrManager } = require("./departmentDataStatus");
 const { backfillExtensionRehire } = require("./extensionRehire");
+const { backfillExtensionRehireNew, EXT_OR_REHIRE_NEW_COLUMN } = require("./extensionRehireNew");
 const {
   HIERARCHY_FROZEN_STATUS_PREFIXES,
   isHierarchyFrozenStatus,
@@ -9982,6 +9983,30 @@ async function backfillExtensionRehireForDealSheets(options = {}) {
 }
 
 /**
+ * Recompute EXT_OR_REHIRE_BY_RMG_NEW (EXT_OR_REHIRE_BY_RMG with the 365-day gap rule) on the Health
+ * deal sheet + CH run-rate. Must run AFTER backfillExtensionRehireForDealSheets — it reads that column.
+ * Idempotent — steady state updates 0 rows. See extensionRehireNew.js.
+ * @param {object} [options] - { datasetId }
+ * @returns {Promise<{updated:number|null, byTable:Object<string,number>}>}
+ */
+async function backfillExtensionRehireNewForDealSheets(options = {}) {
+  const datasetId =
+    typeof options.datasetId === "string" && options.datasetId.trim() !== ""
+      ? options.datasetId.trim()
+      : config.datasetId;
+
+  const result = await backfillExtensionRehireNew(
+    { projectId: config.projectId, datasetId },
+    { queryFn: (sql) => queryObjects(sql, 100) }
+  );
+  const byTableStr = Object.entries(result.byTable)
+    .map(([t, n]) => `${t}=${n}`)
+    .join(" ");
+  logDetail(`[deal sheet] ${EXT_OR_REHIRE_NEW_COLUMN} recompute: updatedRows=${result.updated} ${byTableStr}`);
+  return result;
+}
+
+/**
  * Fill inherited fields on EXTENSION rows whose parent DEAL was synced AFTER them.
  *
  * applyExtensionInheritForInsertRows only looks for the parent at insert time, so an extension that
@@ -10364,6 +10389,7 @@ module.exports = {
   backfillHierarchyEmpNoNaForActive,
   backfillDeliveryPocForActive,
   backfillExtensionRehireForDealSheets,
+  backfillExtensionRehireNewForDealSheets,
   backfillClusterRegionsForDealSheets,
   backfillExtensionParentInheritForDealSheets,
   applyPreviousRecruiterOnRecruiterChange,

@@ -2064,6 +2064,8 @@ const MANUAL_COLUMNS = new Set([
   // by enrich. Listed here only so an update-append carries the last computed value forward instead of
   // blanking the row until the next pass runs.
   "EXT_OR_REHIRE_BY_RMG",
+  // Same idea for the 365-day-gap helper column (extensionRehireNew.js, Health tables only).
+  "EXT_OR_REHIRE_BY_RMG_NEW",
   "FIFTYTWO_TENURE_CANDIDATE_STATUS",
   "FIFTYTWO_TENURE_RTO_LASTDATE",
   "GROUP_DIRECTOR",

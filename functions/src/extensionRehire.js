@@ -562,6 +562,7 @@ module.exports = {
   EXT_OR_REHIRE_RULES,
   STARTED_PLACEMENT_STATUSES,
   RUNRATE_HISTORY_TABLE_IDS,
+  CANDIDATE_KEY_SQL,
   isStartedPlacementStatus,
   classifyExtensionRehire,
   buildUnitKeySql,

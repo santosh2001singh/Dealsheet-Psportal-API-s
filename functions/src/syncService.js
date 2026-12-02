@@ -59,6 +59,7 @@ const {
   backfillHierarchyEmpNoNaForActive,
   backfillDeliveryPocForActive,
   backfillExtensionRehireForDealSheets,
+  backfillExtensionRehireNewForDealSheets,
   backfillClusterRegionsForDealSheets,
   backfillExtensionParentInheritForDealSheets,
   finalizeDealSheetRowForResponse,
@@ -3355,6 +3356,19 @@ async function syncOwnershipChangeLogEffectiveDatesFromExtensions(params = {}) {
     );
   }
 
+  // 4b) EXT_OR_REHIRE_BY_RMG_NEW (Health deal sheet + CH run-rate): step 4's value with the 365-day
+  //     gap rule. Reads step 4's column, so it runs right after it.
+  let extensionRehireNewResult = { updated: null };
+  try {
+    extensionRehireNewResult = await backfillExtensionRehireNewForDealSheets({
+      datasetId: dealSheetDatasetId,
+    });
+  } catch (ernErr) {
+    logLine(
+      `[deal sheet] EXT_OR_REHIRE_BY_RMG_NEW recompute failed (non-fatal): ${String(ernErr?.message || ernErr).slice(0, 200)}`
+    );
+  }
+
   let extParentResult = { updated: null };
   try {
     extParentResult = await backfillExtensionParentInheritForDealSheets({
@@ -3378,13 +3392,14 @@ async function syncOwnershipChangeLogEffectiveDatesFromExtensions(params = {}) {
   }
 
   const elapsedStr = formatDuration(Date.now() - startMs);
-  logLine(`[ownership change logs] effective-date overwrite DONE ownershipUpdated=${result.updated == null ? "n/a" : result.updated} dealSheetUpdated=${dealSheetResult.updated == null ? "n/a" : dealSheetResult.updated} empNoNaFixed=${empNoNaResult.updated == null ? "n/a" : empNoNaResult.updated} deliveryPocFixed=${pocResult.updated == null ? "n/a" : pocResult.updated} extensionRehireFixed=${extensionRehireResult.updated == null ? "n/a" : extensionRehireResult.updated} extParentFilled=${extParentResult.updated == null ? "n/a" : extParentResult.updated} clusterRegionFilled=${clusterRegionResult.updated == null ? "n/a" : clusterRegionResult.updated} elapsed=${elapsedStr}`);
+  logLine(`[ownership change logs] effective-date overwrite DONE ownershipUpdated=${result.updated == null ? "n/a" : result.updated} dealSheetUpdated=${dealSheetResult.updated == null ? "n/a" : dealSheetResult.updated} empNoNaFixed=${empNoNaResult.updated == null ? "n/a" : empNoNaResult.updated} deliveryPocFixed=${pocResult.updated == null ? "n/a" : pocResult.updated} extensionRehireFixed=${extensionRehireResult.updated == null ? "n/a" : extensionRehireResult.updated} extensionRehireNewFixed=${extensionRehireNewResult.updated == null ? "n/a" : extensionRehireNewResult.updated} extParentFilled=${extParentResult.updated == null ? "n/a" : extParentResult.updated} clusterRegionFilled=${clusterRegionResult.updated == null ? "n/a" : clusterRegionResult.updated} elapsed=${elapsedStr}`);
   return {
     updated: result.updated,
     dealSheetUpdated: dealSheetResult.updated,
     empNoNaFixed: empNoNaResult.updated,
     deliveryPocFixed: pocResult.updated,
     extensionRehireFixed: extensionRehireResult.updated,
+    extensionRehireNewFixed: extensionRehireNewResult.updated,
     elapsed: elapsedStr,
   };
 }
