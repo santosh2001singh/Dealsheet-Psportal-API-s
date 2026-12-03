@@ -44,6 +44,15 @@
  *      for the placement's state is Government with that REGION_CODE, over (a)-(c). Additive:
  *      new_cluster_model's Government clients stay Government. No per-placement dates (the tab's
  *      are blank). Same rule as the report's governmentClientAlignment.js.
+ *      A client under more than one Government region code whose placement state is in none of
+ *      its blocks is Government with all its codes "/"-joined (CoreCivic in MN -> "Gov Region 2/
+ *      Gov Region 3"). A state in a block keeps that block's code; a single-region client with no
+ *      state match is not made Government.
+ *   e. Stateless Client Region tab rows (blank STATE, e.g. REGION_CODE Federal for the federal
+ *      agencies, PGOV for Polk County): the client (parent id, else name) takes that code as
+ *      CLIENT_CLUSTER_REGION and as CLUSTER_TYPE on every placement starting on or after
+ *      2026-06-01, in any state, over every other client rule (Regional, Government, cluster).
+ *      The recruiter side is unchanged; targets are "NA" because the type is not Regional.
  *
  * Step 3 — Regional rows show REGION codes instead (isRegionalProgramRow):
  *   cynethealth recruiter, commercial (non-Government) client, not a post-cutover extension of an
@@ -190,6 +199,7 @@ const CLIENT_CODE_SOURCE = Object.freeze({
   CLIENT_ALIGNMENT: "client_alignment",
   REGION_BY_STATE: "client_alignment state + speciality",
   GOVERNMENT_ALIGNMENT: "client_alignment_enriched Government (Regional era)",
+  NATIONAL_ALIGNMENT: "client_alignment_enriched stateless code (Federal / PGOV)",
   NO_MATCH: "no match",
 });
 
@@ -571,6 +581,18 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
     -- DIVISION Government for this state is a Government client (governmentClientAlignment.js in
     -- the report). Additive: new_cluster_model's Government clients stay Government. Narrowest
     -- state list, then lowest code, when several blocks cover the state.
+    -- A Government client listed under more than one region code: every code, "/"-joined, and the
+    -- states all its blocks cover.
+    gov_multi AS (
+      SELECT
+        client_up,
+        ARRAY_TO_STRING(ARRAY_AGG(DISTINCT region_code ORDER BY region_code), '/') AS codes,
+        ARRAY_CONCAT_AGG(state_list) AS all_states
+      FROM ca_rows
+      WHERE division_up = 'GOVERNMENT' AND ARRAY_LENGTH(state_list) > 0
+      GROUP BY 1
+      HAVING COUNT(DISTINCT region_code) > 1
+    ),
     gov_alignment AS (
       SELECT b.DEAL_SHEET_ID,
         ARRAY_AGG(c.region_code ORDER BY ARRAY_LENGTH(c.state_list), c.region_code LIMIT 1)[OFFSET(0)] AS code
@@ -578,6 +600,36 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
       JOIN ca_rows c
         ON c.client_up = b.client_up AND b.state_key IN UNNEST(c.state_list) AND c.division_up = 'GOVERNMENT'
       WHERE b.client_up != '' AND b.state_key != '' AND b.client_lookup_date >= ${cut}
+      GROUP BY 1
+      UNION ALL
+      -- The placement's state is in none of a multi-region client's blocks: the client is still
+      -- Government, shown with all its codes (CoreCivic in MN -> "Gov Region 2/Gov Region 3").
+      -- A single-region client with no state match is not Government here.
+      SELECT b.DEAL_SHEET_ID, m.codes AS code
+      FROM b2 b
+      JOIN gov_multi m ON m.client_up = b.client_up
+      WHERE b.client_up != '' AND b.client_lookup_date >= ${cut}
+        AND b.state_key NOT IN UNNEST(m.all_states)
+    ),
+    -- Stateless Client Region tab rows (blank STATE: Federal, PGOV): the client carries that code
+    -- in every state from the cutover, matched on parent client id, else name.
+    national_rows AS (
+      SELECT
+        UPPER(TRIM(IFNULL(CLIENT_NAME, ''))) AS client_up,
+        SAFE_CAST(CLIENT_ID AS INT64) AS client_id,
+        TRIM(REGION_CODE) AS region_code
+      FROM ${caFqn}
+      WHERE TRIM(IFNULL(REGION_CODE, '')) != '' AND TRIM(IFNULL(STATE, '')) = ''
+        AND (TRIM(IFNULL(CLIENT_NAME, '')) != '' OR CLIENT_ID IS NOT NULL)
+        AND (END_DATE IS NULL OR END_DATE >= CURRENT_DATE())
+    ),
+    national_alignment AS (
+      SELECT b.DEAL_SHEET_ID,
+        ARRAY_AGG(n.region_code ORDER BY IF(n.client_id = b.parent_client_id, 0, 1), n.region_code LIMIT 1)[OFFSET(0)] AS code
+      FROM b2 b
+      JOIN national_rows n
+        ON n.client_id = b.parent_client_id OR (n.client_up != '' AND n.client_up = b.client_up)
+      WHERE b.st >= ${cut}
       GROUP BY 1
     ),
     ncm_rows AS (
@@ -906,6 +958,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         IF(ro.code IS NOT NULL, '${CLIENT_CODE_SOURCE.CLIENT_ALIGNMENT}',
            IF(rbs.code IS NOT NULL, '${CLIENT_CODE_SOURCE.REGION_BY_STATE}', NULL)) AS client_region_alignment_source,
         NULLIF(clp.new_code, '') AS client_log_code,
+        na.code AS national_code,
         b.is_health
       FROM b2 b
       JOIN rec_final r ON r.DEAL_SHEET_ID = b.DEAL_SHEET_ID
@@ -914,6 +967,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
       LEFT JOIN region_by_state rbs ON rbs.DEAL_SHEET_ID = b.DEAL_SHEET_ID
       LEFT JOIN client_log_pick clp ON clp.DEAL_SHEET_ID = b.DEAL_SHEET_ID
       LEFT JOIN spot_clients sc ON sc.rec_email = b.rec_email AND sc.client_up = b.client_up
+      LEFT JOIN national_alignment na ON na.DEAL_SHEET_ID = b.DEAL_SHEET_ID
     ),
     programmed AS (
       SELECT
@@ -941,22 +995,29 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
       IF(p.is_regional AND p.recruiter_region IS NULL, 'no log code for Regional row', p.recruiter_code_source)
         AS recruiter_code_source,
       CASE
+        WHEN p.national_code IS NOT NULL THEN p.national_code
         WHEN NOT p.is_regional THEN
           ${displayCodeSql("p.client_cluster")}
         WHEN p.recruiter_on_spot AND p.spot_client_matched THEN p.recruiter_region
         ELSE COALESCE(p.client_log_code, p.client_region_alignment)
       END AS client_code,
       CASE
+        WHEN p.national_code IS NOT NULL THEN '${CLIENT_CODE_SOURCE.NATIONAL_ALIGNMENT}'
         WHEN NOT p.is_regional THEN p.client_cluster_source
         WHEN p.recruiter_on_spot AND p.spot_client_matched THEN '${CLIENT_CODE_SOURCE.SPOT_PROJECT}'
         WHEN p.client_log_code IS NOT NULL THEN '${CLIENT_CODE_SOURCE.CLIENT_LOG}'
         WHEN p.client_region_alignment IS NOT NULL THEN p.client_region_alignment_source
         ELSE '${CLIENT_CODE_SOURCE.NO_MATCH}'
       END AS client_code_source,
-      IF(p.is_regional, '${PROGRAMME.REGIONAL}', p.client_cluster_model_type) AS client_cluster_type,
+      CASE
+        WHEN p.national_code IS NOT NULL THEN p.national_code
+        WHEN p.is_regional THEN '${PROGRAMME.REGIONAL}'
+        ELSE p.client_cluster_model_type
+      END AS client_cluster_type,
       p.recruiter_cluster AS recruiter_cluster_raw,
       p.client_cluster AS client_cluster_raw,
       CASE
+        WHEN p.national_code IS NOT NULL THEN p.national_code
         WHEN p.is_regional THEN '${PROGRAMME.REGIONAL}'
         WHEN p.client_gov THEN '${PROGRAMME.GOVERNMENT}'
         ELSE '${PROGRAMME.CLUSTER}'
@@ -974,7 +1035,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
                   WHEN '${RECRUITER_CODE_SOURCE.BEFORE_LOG}' THEN '${WHY_BLANK.RECRUITER_BEFORE_LOG}'
                   ELSE '${WHY_BLANK.RECRUITER_NOT_FOUND}'
                 END, NULL),
-              IF(NOT p.is_regional AND p.client_cluster IS NULL,
+              IF(p.national_code IS NULL AND NOT p.is_regional AND p.client_cluster IS NULL,
                 CASE
                   WHEN p.client_up NOT IN (SELECT client_up FROM ncm_clients) THEN '${WHY_BLANK.CLIENT_ABSENT}'
                   WHEN p.client_matched_on = 'client_data_ended' THEN '${WHY_BLANK.CLIENT_DATA_ENDED}'
@@ -982,7 +1043,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
                   WHEN p.client_matched_on = 'superseded' THEN '${WHY_BLANK.CLIENT_SUPERSEDED}'
                   ELSE '${WHY_BLANK.CLIENT_NO_ROW}'
                 END, NULL),
-              IF(p.is_regional
+              IF(p.is_regional AND p.national_code IS NULL
                  AND NOT (p.recruiter_on_spot AND p.spot_client_matched)
                  AND p.client_log_code IS NULL AND p.client_region_alignment IS NULL,
                 '${WHY_BLANK.REGION_NOT_ALIGNED}', NULL)

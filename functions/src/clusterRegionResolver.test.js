@@ -174,7 +174,7 @@ test("Regional rows read client_alignment and client_logs_new and show the Regio
   assert.match(sql, /END_DATE IS NULL OR END_DATE >= CURRENT_DATE\(\)/);
   assert.ok(sql.includes("`p.Cluster_Data.client_logs_new`"));
   assert.match(sql, /c\.division_up = b\.offering_up/, "the block must match the placement's speciality");
-  assert.match(sql, /IF\(p\.is_regional, 'Regional', p\.client_cluster_model_type\)/);
+  assert.match(sql, /WHEN p\.is_regional THEN 'Regional'\s+ELSE p\.client_cluster_model_type/);
 });
 
 test("retired EXC codes display as Gov Region", () => {
@@ -365,4 +365,37 @@ test("Regional-era Government clients come from the Client Region tab (DIVISION 
   assert.match(sql, /WHEN ga\.DEAL_SHEET_ID IS NOT NULL THEN ga\.code/);
   assert.match(sql, /WHEN ga\.DEAL_SHEET_ID IS NOT NULL THEN 'Government'/);
   assert.ok(sql.includes(`'${CLIENT_CODE_SOURCE.GOVERNMENT_ALIGNMENT}'`));
+});
+
+test("stateless Client Region tab codes (Federal, PGOV) become the client region and type from the cutover", () => {
+  const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
+  // Rows with a blank STATE, matched on parent client id or name, placements starting from the cutover.
+  assert.match(sql, /national_rows AS \(/);
+  assert.match(sql, /TRIM\(IFNULL\(STATE, ''\)\) = ''/);
+  assert.match(sql, /ON n\.client_id = b\.parent_client_id OR \(n\.client_up != '' AND n\.client_up = b\.client_up\)/);
+  assert.match(sql, /WHERE b\.st >= DATE '2026-06-01'/);
+  // The code wins over every other client rule, for the region, the type and the programme.
+  assert.match(sql, /WHEN p\.national_code IS NOT NULL THEN p\.national_code\s+WHEN NOT p\.is_regional/);
+  assert.match(sql, /WHEN p\.national_code IS NOT NULL THEN p\.national_code\s+WHEN p\.is_regional THEN 'Regional'\s+ELSE p\.client_cluster_model_type/);
+  assert.match(sql, /WHEN p\.national_code IS NOT NULL THEN p\.national_code\s+WHEN p\.is_regional THEN 'Regional'\s+WHEN p\.client_gov/);
+  assert.ok(sql.includes(`'${CLIENT_CODE_SOURCE.NATIONAL_ALIGNMENT}'`));
+  // A Federal / PGOV row is not reported as an unaligned client.
+  assert.match(sql, /IF\(p\.is_regional AND p\.national_code IS NULL/);
+  // Its type is not Regional, so the targets stay NA.
+  const target = buildRegionTargetSql("resolved", SQL_OPTS);
+  assert.match(target, /= 'Regional', FALSE\)/);
+});
+
+test("a multi-region Government client with no state match gets all its codes", () => {
+  const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
+  // Only clients under 2+ Government codes, codes sorted and "/"-joined, with every block's states.
+  assert.match(sql, /gov_multi AS \(/);
+  assert.match(sql, /ARRAY_TO_STRING\(ARRAY_AGG\(DISTINCT region_code ORDER BY region_code\), '\/'\) AS codes/);
+  assert.match(sql, /HAVING COUNT\(DISTINCT region_code\) > 1/);
+  // Used only when the state is in none of the blocks, from the cutover; a state match keeps its block.
+  assert.match(sql, /UNION ALL[\s\S]*JOIN gov_multi m ON m\.client_up = b\.client_up/);
+  assert.match(sql, /AND b\.state_key NOT IN UNNEST\(m\.all_states\)/);
+  assert.match(sql, /b\.state_key IN UNNEST\(c\.state_list\) AND c\.division_up = 'GOVERNMENT'/);
+  // It flows through gov_alignment, so the row is Government (type, programme, NA targets).
+  assert.match(sql, /WHEN ga\.DEAL_SHEET_ID IS NOT NULL THEN ga\.code/);
 });
