@@ -1176,7 +1176,8 @@ async function buildEnrichedRowsFromDealSheetCandidates(candidates, preloadedSub
       dealSheetPart?.DEAL_TYPE,
       notesForPlacement,
       submittalPart?.PLACEMENT_STATUS,
-      submittalRow
+      submittalRow,
+      jobPart?.PLACEMENT_TYPE
     );
     const extensionDate = resolveExtensionDateForExtensionRow(dealSheetPart?.DEAL_TYPE, notesForPlacement);
     // First SENT_TO_CLIENT for a DEAL; null for an EXTENSION so the contract's DEAL date can be

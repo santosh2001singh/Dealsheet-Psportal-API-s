@@ -447,6 +447,27 @@ function applyFtPaymentTerms(row) {
 }
 
 /**
+ * FT DEAL NEW_HIRE_DATE = the moment the placement first lands in BigQuery (business rule, Dec
+ * 2026). Permanent hires often go straight to STARTED in Nexus with no BOOKED note, so the BOOKED
+ * rule left them blank; for FT the BOOKED / OFFER_REJECTED notes are ignored entirely (the enricher
+ * returns null for FT) and the first insert stamps the time instead.
+ *
+ * Fill-if-empty, first insert only: an update-append (`__CARRIED_FORWARD_UPDATE`) carries the
+ * baseline's value through applyNewHireDateFreeze and is never re-stamped. EXTENSION rows untouched.
+ * @param {object} row
+ * @param {string} insertTs ISO timestamp of this insert
+ */
+function applyFtNewHireDateOnFirstInsert(row, insertTs) {
+  if (!row || typeof row !== "object" || !isFtPlacementRow(row)) return row;
+  const dealType = row.DEAL_TYPE == null ? "" : String(row.DEAL_TYPE).trim().toUpperCase();
+  if (dealType !== "DEAL") return row;
+  if (row.__CARRIED_FORWARD_UPDATE === true) return row;
+  const current = row.NEW_HIRE_DATE;
+  if (current != null && !(typeof current === "string" && current.trim() === "")) return row;
+  return { ...row, NEW_HIRE_DATE: insertTs };
+}
+
+/**
  * Parse date string to UTC milliseconds
  */
 function parseDateStringForDiff(value) {
@@ -1693,9 +1714,11 @@ function resolveOfferRejectedDateFromSubmittalNotes(notes) {
  * @param {object|null|undefined} submittalRow
  * @returns {string|null}
  */
-function resolveNewHireDateForDealRow(dealType, notes, placementStatus, submittalRow) {
+function resolveNewHireDateForDealRow(dealType, notes, placementStatus, submittalRow, placementType) {
   const key = dealType == null ? "" : String(dealType).trim().toUpperCase();
   if (key !== "DEAL") return null;
+  // FT: never from notes — stamped with the first-insert time (applyFtNewHireDateOnFirstInsert).
+  if (isFtPlacementRow({ PLACEMENT_TYPE: placementType })) return null;
   if (isDidNotAcceptPlacementStatus(placementStatus)) {
     const rejected = resolveOfferRejectedDateFromSubmittalNotes(notes);
     if (rejected != null) return rejected;
@@ -2180,6 +2203,7 @@ module.exports = {
   resolveTentativeDateForPlacementRow,
   resolveNewHireDateFromSubmittalNotes,
   resolveNewHireDateForDealRow,
+  applyFtNewHireDateOnFirstInsert,
   resolveOfferRejectedDateFromSubmittalNotes,
   resolveStartAndOfferTimeDates,
   isDidNotAcceptPlacementStatus,

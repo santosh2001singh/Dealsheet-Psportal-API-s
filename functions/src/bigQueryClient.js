@@ -40,6 +40,7 @@ const {
   effectiveMinFilterDate,
   applyEndedPlacementStatusByInitialStart,
   applyFtPaymentTerms,
+  applyFtNewHireDateOnFirstInsert,
 } = require("./columnMappings");
 const {
   isCynetHealthCanadaRecruiter,
@@ -2633,6 +2634,17 @@ async function insertEnrichedDealSheetBatch(combinedRows, insertIdBase, options 
 
   rowsToInsert = await applyPreviousRecruiterIntoNewRecruiterHierarchyForRows(rowsToInsert);
 
+  // FT DEAL first insert: NEW_HIRE_DATE = insert time, BEFORE the hierarchy step (it anchors on
+  // NEW_HIRE_DATE). Ended tables wait until after the active-table inherit below, so an FT placement
+  // already in the active table keeps its original insert date there.
+  const ftNewHireInsertTs = new Date().toISOString();
+  const insertIntoEndedTable = ENDED_DEAL_SHEET_TABLE_IDS.includes(
+    String(resolveBqDatasetTable(options).tableId ?? "").trim()
+  );
+  if (!insertIntoEndedTable) {
+    rowsToInsert = rowsToInsert.map((row) => applyFtNewHireDateOnFirstInsert(row, ftNewHireInsertTs));
+  }
+
   rowsToInsert = await applyDealRecruiterHierarchyForInsertRows(
     rowsToInsert,
     resolveBqDatasetTable(options)
@@ -2709,6 +2721,9 @@ async function insertEnrichedDealSheetBatch(combinedRows, insertIdBase, options 
     datasetId: options.datasetId,
     tableId: options.tableId,
   });
+
+  // Ended-table FT DEAL not found in the active table: stamp the insert time (fill-if-empty).
+  rowsToInsert = rowsToInsert.map((row) => applyFtNewHireDateOnFirstInsert(row, ftNewHireInsertTs));
 
   rowsToInsert = applyExtensionStartDatesForInsertRows(rowsToInsert);
 
@@ -10180,6 +10195,8 @@ async function finalizeDealSheetRowForResponse(row, baseline, options = {}) {
     current = applyFrozenStatusCsmCarryForward({ ...current, __CARRIED_FORWARD_UPDATE: true }, baseline);
   }
   let arr = [current];
+  // FT DEAL with no baseline: preview the NEW_HIRE_DATE the first insert will stamp.
+  arr = arr.map((r) => applyFtNewHireDateOnFirstInsert(r, new Date().toISOString()));
   arr = await applyExtensionInheritForInsertRows(arr, options);
   arr = await applyPreviousRecruiterIntoNewRecruiterHierarchyForRows(arr);
   arr = await applyDealRecruiterHierarchyForInsertRows(arr, options);
