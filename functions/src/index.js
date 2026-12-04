@@ -41,6 +41,12 @@ const { transformOfferRejectedEndedRowsForBigQuery } = require("./offerRejectedR
 const { assignNewContractIdForPlacement } = require("./contractIdOverride");
 const { runAitaWebhookSyncHealth } = require("./aitaWebhook");
 const { runSystemsDealSheetSync } = require("./systemsDealSheetSync");
+const {
+  DNA_BACKUP_CREATED_DATE_FROM,
+  DNA_BACKUP_SUBMITTAL_CODES,
+  DNA_BACKUP_FIRST_INSERT_PLACEMENT_STATUSES,
+  buildDidNotAcceptBackupSyncParams,
+} = require("./didNotAcceptBackup");
 const config = require("./config");
 
 admin.initializeApp();
@@ -991,6 +997,42 @@ exports.dealSheetSyncTriggerLocums = buildDealSheetInsertTrigger(
   "locums",
   "dealSheetSyncTriggerLocums",
   "20 8-19 * * 1-5"
+);
+
+/**
+ * Scheduled DID NOT ACCEPT backup insert (health). Lists OFFER_REJECTED submittals created since
+ * DNA_BACKUP_CREATED_DATE_FROM, keeps the ones with a blank start_date, and inserts any whose
+ * PLACEMENT_ID is not in BigQuery yet. See didNotAcceptBackup.js for why the normal insert trigger
+ * misses these. Once a day at 07:30 ET, before the 08:00 health insert; shares the health insert
+ * run lock so the two never insert the same placement at the same time.
+ */
+exports.dealSheetDidNotAcceptBackupTriggerHealth = onSchedule(
+  {
+    schedule: "30 7 * * *",
+    timeZone: "America/New_York",
+    region: REGION,
+    timeoutSeconds: SCHEDULE_TIMEOUT_SEC,
+    memory: SCHEDULE_MEMORY,
+  },
+  async (event) => {
+    const label = "dealSheetDidNotAcceptBackupTriggerHealth";
+    logLine(
+      `[${label}] Gen2 onSchedule region=${REGION} scheduleTime=${event.scheduleTime || "n/a"}; codes=${DNA_BACKUP_SUBMITTAL_CODES} created_date_from=${DNA_BACKUP_CREATED_DATE_FROM} blank start_date only; insert-only (skip if PLACEMENT_ID / DEAL_SHEET_ID exists); first_insert_allowlist=${DNA_BACKUP_FIRST_INSERT_PLACEMENT_STATUSES}`
+    );
+    return withTimingAsync(label, async () => {
+      const { ran, result } = await withRunLock("insert-health", { label }, () =>
+        syncEnrichedDealSheetCandidatesToBigQuery(buildDidNotAcceptBackupSyncParams())
+      );
+      if (!ran) {
+        logLine(`[${label}] SKIPPED: a health insert run is in progress; next daily run picks these up.`);
+        return { skipped: true, reason: "run already in progress" };
+      }
+      logLine(
+        `[${label}] DONE inserted=${result.inserted} candidatesProcessed=${result.candidatesProcessed} errorBatches=${result.errorBatches} elapsed=${result.elapsed || "n/a"}`
+      );
+      return { success: true, result };
+    });
+  }
 );
 
 /**

@@ -2056,12 +2056,24 @@ async function syncEnrichedDealSheetCandidatesToBigQuery(params = {}) {
       ? params.submittal_start_date_from.trim()
       : "";
 
+  // Server-side submittal CREATED date lower bound (Nexus `created_date_from`). Used by the
+  // DID NOT ACCEPT backup trigger, which cannot use start_date_from: Nexus blanks a submittal's
+  // start_date once the offer is rejected, so start_date_from never returns those submittals.
+  const submittalCreatedDateFrom =
+    typeof params.submittal_created_date_from === "string" && params.submittal_created_date_from.trim() !== ""
+      ? params.submittal_created_date_from.trim()
+      : "";
+  // Optional per-submittal filter applied to each list page BEFORE any deal-sheet / enrich call.
+  const submittalRowFilterFn =
+    typeof params.submittal_row_filter_fn === "function" ? params.submittal_row_filter_fn : null;
+
   const submittalBasePath = "/api/job-submittals/";
   const urlQuery = {
     organization_submittal_status_code: allowedSubmittalCodes,
     per_page: perPage,
     page: 1,
     ...(submittalStartDateFrom ? { start_date_from: submittalStartDateFrom } : {}),
+    ...(submittalCreatedDateFrom ? { created_date_from: submittalCreatedDateFrom } : {}),
   };
 
   const url = buildUrl(`${config.nexus.baseUrl}${submittalBasePath}`, urlQuery);
@@ -2153,6 +2165,7 @@ async function syncEnrichedDealSheetCandidatesToBigQuery(params = {}) {
               per_page: perPage,
               page: data.submittalPageNext,
               ...(submittalStartDateFrom ? { start_date_from: submittalStartDateFrom } : {}),
+              ...(submittalCreatedDateFrom ? { created_date_from: submittalCreatedDateFrom } : {}),
             });
             checkpointLoadedNextUrl = nextUrl;
             logLine(
@@ -2414,24 +2427,33 @@ async function syncEnrichedDealSheetCandidatesToBigQuery(params = {}) {
       //
       // health is untouched: no filter is applied for it.
       // rowMatchesSyncDomainForRow still runs after enrich for every domain, as the safety net.
-      const submittalsForDomain =
+      const submittalsForDomainRaw =
         syncDomain === "canada"
           ? submittalItems.filter(submittalMayBeCanada)
           : syncDomain === "locums"
             ? submittalItems.filter(submittalMayBeLocums)
             : submittalItems;
-      if (syncDomain === "canada" && submittalsForDomain.length !== submittalItems.length) {
-        const dropped = submittalItems.length - submittalsForDomain.length;
-        totalSubmittalsSkippedNonCanada += dropped;
+      // Caller-supplied submittal filter (e.g. DID NOT ACCEPT backup: only blank start_date).
+      const submittalsForDomain = submittalRowFilterFn
+        ? submittalsForDomainRaw.filter((s) => submittalRowFilterFn(s))
+        : submittalsForDomainRaw;
+      if (submittalRowFilterFn && submittalsForDomain.length !== submittalsForDomainRaw.length) {
         logLine(
-          `[enriched sync] STEP 2/5 canada pre-filter: kept=${submittalsForDomain.length} droppedNonCanada=${dropped} (no enrich calls made for those)`
+          `[enriched sync] STEP 2/5 submittal_row_filter_fn: kept=${submittalsForDomain.length} dropped=${submittalsForDomainRaw.length - submittalsForDomain.length} (no enrich calls made for those)`
         );
       }
-      if (syncDomain === "locums" && submittalsForDomain.length !== submittalItems.length) {
-        const dropped = submittalItems.length - submittalsForDomain.length;
+      if (syncDomain === "canada" && submittalsForDomainRaw.length !== submittalItems.length) {
+        const dropped = submittalItems.length - submittalsForDomainRaw.length;
+        totalSubmittalsSkippedNonCanada += dropped;
+        logLine(
+          `[enriched sync] STEP 2/5 canada pre-filter: kept=${submittalsForDomainRaw.length} droppedNonCanada=${dropped} (no enrich calls made for those)`
+        );
+      }
+      if (syncDomain === "locums" && submittalsForDomainRaw.length !== submittalItems.length) {
+        const dropped = submittalItems.length - submittalsForDomainRaw.length;
         totalSubmittalsSkippedNonLocums += dropped;
         logLine(
-          `[enriched sync] STEP 2/5 locums pre-filter: kept=${submittalsForDomain.length} droppedNoLocumsClientOffering=${dropped} (no enrich calls made for those)`
+          `[enriched sync] STEP 2/5 locums pre-filter: kept=${submittalsForDomainRaw.length} droppedNoLocumsClientOffering=${dropped} (no enrich calls made for those)`
         );
       }
 
