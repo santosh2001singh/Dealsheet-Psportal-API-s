@@ -16,18 +16,11 @@ function normalizeString(value) {
   return s || null;
 }
 
-function buildEmployeeName(firstName, lastName) {
-  const first = normalizeString(firstName) || "";
-  const last = normalizeString(lastName) || "";
-  const full = `${first} ${last}`.trim();
-  return full || null;
-}
-
 function mapBasicDetailToRow(detail) {
-  const firstName = normalizeString(detail?.FirstName);
-  const lastName = normalizeString(detail?.LastName);
   return {
-    Employee_Name: buildEmployeeName(firstName, lastName),
+    // PeopleStrong now returns the full name (incl. middle name) as EmployeeName — store it as-is.
+    Employee_Name: normalizeString(detail?.EmployeeName),
+    goes_by_name: normalizeString(detail?.nickname),
     employee_id: normalizeString(detail?.["Employee Id"]),
     email: normalizeString(detail?.Email),
     designation: normalizeString(detail?.Designation),
@@ -38,8 +31,8 @@ function mapBasicDetailToRow(detail) {
     manager_email: normalizeString(detail?.["Manager Email"]),
     hr_email: normalizeString(detail?.["HR Email"]),
     department_head_email: normalizeString(detail?.["Department Head Email"]),
-    first_name: firstName,
-    last_name: lastName,
+    first_name: normalizeString(detail?.FirstName),
+    last_name: normalizeString(detail?.LastName),
     business_unit: normalizeString(detail?.["Business Unit"]),
     functional_manager_name: normalizeString(detail?.FunctionalManagerName),
     grade: normalizeString(detail?.Grade),
