@@ -106,3 +106,30 @@ test("a budget-stopped run keeps its checkpoint even when hasMore is false", () 
     "deleting here would restart the pass from 0 and lose all progress"
   );
 });
+
+test("health defaults to 18 min in code; canada/locums keep 22 min", () => {
+  delete process.env.UPDATE_LOOP_BUDGET_MS;
+  delete process.env.UPDATE_LOOP_BUDGET_MS_HEALTH;
+  assert.equal(resolveUpdateLoopBudgetMs("health"), 1080000);
+  assert.equal(resolveUpdateLoopBudgetMs("canada"), 1320000);
+  assert.equal(resolveUpdateLoopBudgetMs("locums"), 1320000);
+  assert.equal(resolveUpdateLoopBudgetMs(null), 1320000);
+});
+
+test("UPDATE_LOOP_BUDGET_MS_<DOMAIN> beats the global env, which beats the domain default", () => {
+  process.env.UPDATE_LOOP_BUDGET_MS = "1200000";
+  assert.equal(resolveUpdateLoopBudgetMs("health"), 1200000, "global env overrides the health code default");
+  process.env.UPDATE_LOOP_BUDGET_MS_HEALTH = "900000";
+  assert.equal(resolveUpdateLoopBudgetMs("health"), 900000);
+  assert.equal(resolveUpdateLoopBudgetMs("canada"), 1200000, "domain env is per domain");
+  process.env.UPDATE_LOOP_BUDGET_MS_HEALTH = "junk";
+  assert.equal(resolveUpdateLoopBudgetMs("health"), 1200000, "bad domain env falls through");
+  delete process.env.UPDATE_LOOP_BUDGET_MS;
+  delete process.env.UPDATE_LOOP_BUDGET_MS_HEALTH;
+});
+
+test("a per-domain budget is clamped under the timeout too", () => {
+  process.env.UPDATE_LOOP_BUDGET_MS_HEALTH = "3600000";
+  assert.ok(resolveUpdateLoopBudgetMs("health") <= 1800 * 1000 * 0.9);
+  delete process.env.UPDATE_LOOP_BUDGET_MS_HEALTH;
+});

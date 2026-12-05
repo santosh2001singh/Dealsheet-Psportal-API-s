@@ -94,6 +94,13 @@ const { createUpdateLoopPrefetcher, resolveUpdatePrefetchChunk } = require("./up
 const { normalizeContractIdOrNull } = require("./contractIdFormat");
 const { getCheckpointRef } = require("./firestoreWorkspace");
 const {
+  CLUSTER_FILL_STATE_KEY,
+  decideClusterFill,
+  resolveClusterFillMinIntervalMs,
+  resolveClusterFillTimeReserveMs,
+  resolveClusterTraceMaxAgeMs,
+} = require("./clusterFillSchedule");
+const {
   isCanadaDealSheetRow,
   submittalMayBeCanada,
   CANADA_EXCLUDED_API_OWNED_COLUMNS,
@@ -3317,6 +3324,46 @@ async function syncOwnershipChangeLogDatesForDomain(params = {}) {
   return { updated: result.updated, elapsed };
 }
 
+/**
+ * Cluster/region fill gated by clusterFillSchedule: skipped when another trigger filled within the
+ * interval or when too little time is left before deadlineAtMs. Records the start time in Firestore
+ * BEFORE running, so the other Health trigger does not start a second fill in the same window.
+ * @returns {Promise<{updated:number|null, skipped?:string}>}
+ */
+async function runClusterRegionFillIfDue({ datasetId, deadlineAtMs = null } = {}) {
+  const nowMs = Date.now();
+  const stateRef = getCheckpointRef(CLUSTER_FILL_STATE_KEY);
+  let lastRunAtMs = null;
+  try {
+    const snap = await stateRef.get();
+    const ms = snap.exists ? Date.parse(String(snap.data()?.lastRunAt || "")) : NaN;
+    lastRunAtMs = Number.isFinite(ms) ? ms : null;
+  } catch (err) {
+    logLine(`[deal sheet] cluster/region fill state read failed (treating as due): ${String(err?.message || err).slice(0, 160)}`);
+  }
+  const decision = decideClusterFill({
+    nowMs,
+    deadlineAtMs,
+    lastRunAtMs,
+    minIntervalMs: resolveClusterFillMinIntervalMs(),
+    timeReserveMs: resolveClusterFillTimeReserveMs(),
+  });
+  if (!decision.run) {
+    logLine(`[deal sheet] cluster/region fill SKIPPED (${decision.reason})`);
+    return { updated: null, skipped: decision.reason };
+  }
+  try {
+    await stateRef.set({ key: CLUSTER_FILL_STATE_KEY, lastRunAt: new Date(nowMs).toISOString() }, { merge: true });
+  } catch (err) {
+    logLine(`[deal sheet] cluster/region fill state write failed (non-fatal): ${String(err?.message || err).slice(0, 160)}`);
+  }
+  logLine(`[deal sheet] cluster/region fill START (${decision.reason})`);
+  return backfillClusterRegionsForDealSheets({
+    datasetId,
+    traceMaxAgeMs: resolveClusterTraceMaxAgeMs(),
+  });
+}
+
 async function syncOwnershipChangeLogEffectiveDatesFromExtensions(params = {}) {
   const dealSheetDatasetId =
     typeof params.deal_sheet_bq_dataset === "string" && params.deal_sheet_bq_dataset.trim() !== ""
@@ -3325,7 +3372,10 @@ async function syncOwnershipChangeLogEffectiveDatesFromExtensions(params = {}) {
   // Scoped to the calling trigger's domain — see syncInorganicHierarchyLogsFromBigQuery.
   const domain = normalizeSyncDomain(params?.sync_domain);
   const startMs = Date.now();
-  logLine(`[ownership change logs] === syncOwnershipChangeLogEffectiveDatesFromExtensions START === domain=${domain ?? "all"}`);
+  // Hard end of the calling trigger run (its start + function timeout). Optional: callers without it
+  // (manual / HTTP) get no time guard, exactly as before.
+  const deadlineAtMs = Number.isFinite(Number(params?.deadline_at_ms)) ? Number(params.deadline_at_ms) : null;
+  logLine(`[ownership change logs] === syncOwnershipChangeLogEffectiveDatesFromExtensions START === domain=${domain ?? "all"}${deadlineAtMs ? ` timeLeft=${Math.round((deadlineAtMs - startMs) / 1000)}s` : ""}`);
   // ownership_change_logs: re-date the system's rows against the CURRENT deal sheet — a provisional
   // END_DATE + 1 / TENTATIVE_END_DATE + 1 becomes the next extension's START_DATE once it is booked.
   // Data team rows are never touched (ownershipChangeLogRules.resolveStoredOwnershipLogDates).
@@ -3355,20 +3405,30 @@ async function syncOwnershipChangeLogEffectiveDatesFromExtensions(params = {}) {
   //  6) RECRUITER_CLUSTER_REGION / CLIENT_CLUSTER_REGION / CLUSTER_TYPE on the cynet health tables
   //     (fill-if-empty), PLACEMENT_TARGET / RECRUITER_TARGET (recomputed), plus the cluster trace rebuild. Post-sync because the recruiter history and
   //     the client cluster tables move independently of any one placement.
+  // Light time guard for the maintenance backfills below: all idempotent, so a step skipped near the
+  // deadline is simply done by the next run instead of pushing this one past the function timeout.
+  const MAINTENANCE_MIN_LEFT_MS = 3 * 60 * 1000;
+  const outOfTime = (step) => {
+    if (deadlineAtMs == null) return false;
+    const leftMs = deadlineAtMs - Date.now();
+    if (leftMs >= MAINTENANCE_MIN_LEFT_MS) return false;
+    logLine(`[deal sheet] ${step} SKIPPED (time guard: ${Math.max(0, Math.round(leftMs / 1000))}s left)`);
+    return true;
+  };
   let empNoNaResult = { updated: null };
-  try {
+  if (!outOfTime("emp-no NA backfill")) try {
     empNoNaResult = await backfillHierarchyEmpNoNaForActive({ datasetId: dealSheetDatasetId });
   } catch (bfErr) {
     logLine(`[deal sheet] emp-no NA backfill failed (non-fatal): ${String(bfErr?.message || bfErr).slice(0, 200)}`);
   }
   let pocResult = { updated: null };
-  try {
+  if (!outOfTime("DELIVERY_POC backfill")) try {
     pocResult = await backfillDeliveryPocForActive({ datasetId: dealSheetDatasetId });
   } catch (pocErr) {
     logLine(`[deal sheet] DELIVERY_POC backfill failed (non-fatal): ${String(pocErr?.message || pocErr).slice(0, 200)}`);
   }
   let extensionRehireResult = { updated: null };
-  try {
+  if (!outOfTime("EXT_OR_REHIRE_BY_RMG recompute")) try {
     extensionRehireResult = await backfillExtensionRehireForDealSheets({
       datasetId: dealSheetDatasetId,
     });
@@ -3381,7 +3441,7 @@ async function syncOwnershipChangeLogEffectiveDatesFromExtensions(params = {}) {
   // 4b) EXT_OR_REHIRE_BY_RMG_NEW (Health deal sheet + CH run-rate): step 4's value with the 365-day
   //     gap rule. Reads step 4's column, so it runs right after it.
   let extensionRehireNewResult = { updated: null };
-  try {
+  if (!outOfTime("EXT_OR_REHIRE_BY_RMG_NEW recompute")) try {
     extensionRehireNewResult = await backfillExtensionRehireNewForDealSheets({
       datasetId: dealSheetDatasetId,
     });
@@ -3392,7 +3452,7 @@ async function syncOwnershipChangeLogEffectiveDatesFromExtensions(params = {}) {
   }
 
   let extParentResult = { updated: null };
-  try {
+  if (!outOfTime("EXTENSION parent-deal late-arrival backfill")) try {
     extParentResult = await backfillExtensionParentInheritForDealSheets({
       datasetId: dealSheetDatasetId,
     });
@@ -3402,10 +3462,14 @@ async function syncOwnershipChangeLogEffectiveDatesFromExtensions(params = {}) {
     );
   }
 
+  // 6) Cluster/region fill: at most once per interval across the Health insert + update triggers, never
+  //    started without enough time left before this run's deadline, trace rebuilt ~daily. See
+  //    clusterFillSchedule.js for why (504s on 2026-12-02 / 2026-12-04).
   let clusterRegionResult = { updated: null };
   try {
-    clusterRegionResult = await backfillClusterRegionsForDealSheets({
+    clusterRegionResult = await runClusterRegionFillIfDue({
       datasetId: dealSheetDatasetId,
+      deadlineAtMs: deadlineAtMs,
     });
   } catch (crErr) {
     logLine(
@@ -3558,10 +3622,29 @@ function buildActiveUpdateRefreshParams(target, baseParams = {}) {
  *
  * @returns {number}
  */
-function resolveUpdateLoopBudgetMs() {
-  const raw = process.env.UPDATE_LOOP_BUDGET_MS;
-  const n = parseInt(String(raw != null && raw !== "" ? raw : "1320000").trim(), 10);
-  const requested = Number.isFinite(n) && n > 0 ? n : 1320000;
+// Per-domain loop budget defaults. Health's post-loop work (audit-log scans + deal-sheet maintenance
+// backfills) is far heavier than Canada's / Locums', and at 22 min it ran past the 1800s timeout
+// (504s on 2026-12-02 and 2026-12-04), so Health gets 18 min by default — in code, so a deploy that
+// rewrites the Cloud Run env from functions/.env cannot silently drop it.
+const UPDATE_LOOP_BUDGET_DEFAULT_MS = 1320000;
+const UPDATE_LOOP_BUDGET_DOMAIN_DEFAULT_MS = Object.freeze({ health: 1080000 });
+
+function parsePositiveMs(raw) {
+  if (raw == null) return null;
+  const n = parseInt(String(raw).trim(), 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * @param {string|null} [domain] - sync domain; precedence is UPDATE_LOOP_BUDGET_MS_<DOMAIN> env,
+ *   then UPDATE_LOOP_BUDGET_MS env, then the domain's code default, then 22 min.
+ */
+function resolveUpdateLoopBudgetMs(domain = null) {
+  const key = typeof domain === "string" ? domain.trim().toLowerCase() : "";
+  const domainEnv = key ? parsePositiveMs(process.env[`UPDATE_LOOP_BUDGET_MS_${key.toUpperCase()}`]) : null;
+  const globalEnv = parsePositiveMs(process.env.UPDATE_LOOP_BUDGET_MS);
+  const requested =
+    domainEnv ?? globalEnv ?? UPDATE_LOOP_BUDGET_DOMAIN_DEFAULT_MS[key] ?? UPDATE_LOOP_BUDGET_DEFAULT_MS;
   // 1800s is the deployed timeoutSeconds (SCHEDULE_TIMEOUT_SEC in index.js).
   const ceiling = Math.floor(1800 * 1000 * 0.9);
   return Math.min(requested, ceiling);
@@ -3746,7 +3829,7 @@ async function syncExistingActiveDealSheetUpdatesFromBigQuery(params = {}) {
   // guessed three times (500, then 300) and each guess broke as soon as Nexus changed speed:
   // placements ran at ~1.7s each on 2026-09-11 and ~15s each on 2026-09-16, a 9x swing. A deadline
   // adapts to both without anyone re-tuning a number.
-  const loopBudgetMs = resolveUpdateLoopBudgetMs();
+  const loopBudgetMs = resolveUpdateLoopBudgetMs(syncDomain);
 
   // NOT fetchAllMax. Each unit here is one whole placement, and refreshPlacementRecordToBigQuery
   // costs ~13 Nexus requests per placement (1 job-submittals + 1 deal-sheet-candidates in
@@ -4080,6 +4163,7 @@ async function syncExistingActiveDealSheetUpdatesFromBigQuery(params = {}) {
 
 module.exports = {
   resolveUpdateLoopBudgetMs,
+  runClusterRegionFillIfDue,
   resolvePriorityBudgetSharePct,
   ENRICH_LOG_WRITES_DISABLED_DOMAINS,
   domainWritesEnrichLogs,

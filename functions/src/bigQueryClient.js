@@ -199,7 +199,8 @@ const {
   isHierarchyFrozenStatus,
   hierarchyOpenStatusSqlPredicate,
 } = require("./hierarchyFrozenStatus");
-const { backfillClusterRegions } = require("./clusterRegionResolver");
+const { backfillClusterRegions, CLUSTER_TRACE_TABLE_ID } = require("./clusterRegionResolver");
+const { decideTraceRebuild } = require("./clusterFillSchedule");
 // Required lazily inside the wrapper: extensionParentBackfill reads
 // EXTENSION_PARENT_DEAL_INHERIT_COLUMNS back off this module, so a top-level require here would be a
 // cycle and would see an empty exports object.
@@ -10056,6 +10057,22 @@ async function backfillExtensionParentInheritForDealSheets(options = {}) {
 }
 
 /**
+ * A table's last-modified time from its metadata (a free API call, no query bytes).
+ * @returns {Promise<{ lastModifiedMs: number|null, missing: boolean }>}
+ */
+async function fetchTableLastModifiedMs(datasetId, tableId) {
+  try {
+    const [meta] = await bigquery.dataset(datasetId).table(tableId).getMetadata();
+    const ms = Number(meta?.lastModifiedTime);
+    return { lastModifiedMs: Number.isFinite(ms) ? ms : null, missing: false };
+  } catch (err) {
+    if (err?.code === 404) return { lastModifiedMs: null, missing: true };
+    logDetail(`[deal sheet] table metadata read failed ${datasetId}.${tableId}: ${String(err?.message || err).slice(0, 160)}`);
+    return { lastModifiedMs: null, missing: false };
+  }
+}
+
+/**
  * Fill RECRUITER_CLUSTER_REGION / CLIENT_CLUSTER_REGION / CLUSTER_TYPE (+ PLACEMENT_TARGET /
  * RECRUITER_TARGET, recomputed every run) on the cynet health deal sheet
  * (active + ended) with where each side sat AT THE TIME OF THE PLACEMENT, then rebuild the trace table
@@ -10065,7 +10082,7 @@ async function backfillExtensionParentInheritForDealSheets(options = {}) {
  * this is safe to re-run. Post-sync rather than insert-time, because the recruiter history and the
  * client cluster tables move independently of any one placement — a recruiter's region change has to
  * be picked up by rows that were inserted before it was recorded.
- * @param {object} [options] - { datasetId, skipTrace }
+ * @param {object} [options] - { datasetId, skipTrace, traceMaxAgeMs }
  * @returns {Promise<{updated:number|null, byTable:Object<string,number>, traceTableId:string|null}>}
  */
 async function backfillClusterRegionsForDealSheets(options = {}) {
@@ -10074,8 +10091,24 @@ async function backfillClusterRegionsForDealSheets(options = {}) {
       ? options.datasetId.trim()
       : config.datasetId;
 
+  // Trace rebuild is diagnostics only and costs about as much as the fill itself, so an hourly caller
+  // passes traceMaxAgeMs and the trace is rebuilt only when the table is older than that
+  // (clusterFillSchedule.decideTraceRebuild). An explicit skipTrace still wins.
+  let skipTrace = options.skipTrace === true;
+  if (!skipTrace && Number.isFinite(options.traceMaxAgeMs)) {
+    const meta = await fetchTableLastModifiedMs(datasetId, CLUSTER_TRACE_TABLE_ID);
+    const decision = decideTraceRebuild({
+      nowMs: Date.now(),
+      traceLastModifiedMs: meta.lastModifiedMs,
+      traceMissing: meta.missing,
+      maxAgeMs: options.traceMaxAgeMs,
+    });
+    skipTrace = !decision.rebuild;
+    logDetail(`[deal sheet] cluster trace ${decision.rebuild ? "REBUILD" : "skip"} (${decision.reason})`);
+  }
+
   const result = await backfillClusterRegions(
-    { projectId: config.projectId, datasetId, skipTrace: options.skipTrace === true },
+    { projectId: config.projectId, datasetId, skipTrace },
     // Multi-statement script: bigquery.query returns the rows of the final SELECT (per-table counts).
     { queryFn: (sql) => queryObjects(sql, 100) }
   );
@@ -10408,6 +10441,7 @@ module.exports = {
   backfillExtensionRehireForDealSheets,
   backfillExtensionRehireNewForDealSheets,
   backfillClusterRegionsForDealSheets,
+  fetchTableLastModifiedMs,
   backfillExtensionParentInheritForDealSheets,
   applyPreviousRecruiterOnRecruiterChange,
   finalizeDealSheetRowForResponse,

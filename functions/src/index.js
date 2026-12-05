@@ -772,6 +772,9 @@ exports.peoplestrongEmployeeDetailsSyncTrigger = onSchedule(
  * @param {string} label - trigger name, used as the log prefix
  */
 async function runDealSheetInsertSyncForDomain(domain, label) {
+  // Hard end of this run, 1 min early for the time before this function was entered (lock acquire,
+  // cold start). Post-sync maintenance uses it to skip work that would push the run past the timeout.
+  const runDeadlineAtMs = Date.now() + SCHEDULE_TIMEOUT_SEC * 1000 - 60 * 1000;
   const bqDataset = "rr_project_data";
   const organizationSubmittalCodes = ACTIVE_BOOTSTRAP_SUBMITTAL_CODES;
   const firstInsertPlacementStatuses = ACTIVE_BOOTSTRAP_FIRST_INSERT_PLACEMENT_STATUSES;
@@ -876,6 +879,7 @@ async function runDealSheetInsertSyncForDomain(domain, label) {
       sync_domain: domain,
       deal_sheet_bq_dataset: bqDataset,
       bq_table: "ownership_change_logs",
+      deadline_at_ms: runDeadlineAtMs,
     });
     logLine(
       `[${label}] ownership effective-date overwrite updated=${ownershipEffectiveDateResult.updated == null ? "n/a" : ownershipEffectiveDateResult.updated} elapsed=${ownershipEffectiveDateResult.elapsed || "n/a"}`
@@ -1046,6 +1050,9 @@ exports.dealSheetDidNotAcceptBackupTriggerHealth = onSchedule(
  * @param {string} label - trigger name, used as the log prefix
  */
 async function runDealSheetUpdateSyncForDomain(domain, label) {
+  // Hard end of this run, 1 min early for the time before this function was entered (lock acquire,
+  // cold start). Post-sync maintenance uses it to skip work that would push the run past the timeout.
+  const runDeadlineAtMs = Date.now() + SCHEDULE_TIMEOUT_SEC * 1000 - 60 * 1000;
   const bqDataset = "rr_project_data";
   const maxPairsPerRun = resolveDealSheetUpdateTriggerMaxPairs();
   const checkpointKey = `${ACTIVE_UPDATE_SYNC_CHECKPOINT_KEY}-${domain}`;
@@ -1150,6 +1157,7 @@ async function runDealSheetUpdateSyncForDomain(domain, label) {
       sync_domain: domain,
       deal_sheet_bq_dataset: bqDataset,
       bq_table: "ownership_change_logs",
+      deadline_at_ms: runDeadlineAtMs,
     });
     logLine(
       `[${label}] ownership date sync updated=${ownershipEffectiveDateResult.updated == null ? "n/a" : ownershipEffectiveDateResult.updated} dealSheetUpdated=${ownershipEffectiveDateResult.dealSheetUpdated == null ? "n/a" : ownershipEffectiveDateResult.dealSheetUpdated} elapsed=${ownershipEffectiveDateResult.elapsed || "n/a"}`
