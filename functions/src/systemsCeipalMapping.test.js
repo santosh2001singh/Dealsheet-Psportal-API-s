@@ -28,12 +28,13 @@ test("maps the API sample record to the CS_TABLE_RUNRATE columns", () => {
   const r = m.mapCeipalRecordToRow(REC, { todayIso: "2026-11-18" });
   assert.equal(r.PLACEMENT_ID, "PLC-13831");
   assert.equal(r.PLACEMENT_TYPE, "CT");
-  assert.equal(r.PLACEMENT_STATUS, "TERMINATED");
+  assert.equal(r.PLACEMENT_STATUS, "ENDED");
   assert.equal(r.START_DATE, "2026-03-04");
   assert.equal(r.END_DATE, "2026-04-13");
   assert.equal(r.TENTATIVE_END_DATE, "2026-09-16");
   assert.equal(r.SUBMISSION_DATE, "2025-07-11 11:03:00");
-  assert.equal(r.CANDIDATE_NO, "615-300-7453");
+  assert.equal(r.CELL_PHONE, "615-300-7453");
+  assert.equal(r.CANDIDATE_NO, undefined);
   assert.equal(r.TYPE, "W2");
   assert.equal(r.CLIENT_TYPE, "SI");
   assert.equal(r.INV_CYC_TO_CLT, "Monthly");
@@ -46,10 +47,17 @@ test("maps the API sample record to the CS_TABLE_RUNRATE columns", () => {
   assert.equal(r.ONSITE_GROUP_HEAD, null, '"Test Account" is null');
   assert.equal(r.DELIVERY_POC, "Avneesh Shukla");
   assert.equal(r.ENTITY, "SYSTEMS");
-  assert.equal(r.CURRENCY, "USD");
+  assert.equal("CURRENCY" in r, false);
   assert.equal(r.GP_PERCENTAGE, 27.59);
   assert.equal(r.MARGIN, 8, "MARGIN = CEIPAL Bill - Pay");
-  assert.equal(r.CEIPAL_RECRUITER_EMP_NO, "CY1726");
+  assert.equal(r.__CEIPAL_RECRUITER_EMP_NO, "CY1726");
+  for (const gone of ["CEIPAL_RECRUITER_EMP_NO", "CEIPAL_MODIFIED_ON", "DATA_SOURCE", "CEIPAL_APPLICANT_ID", "JOB_CODE",
+    "CLIENT_JOB_ID", "CATEG_OF_POS", "CLIENT", "END_CLIENT_OR_FACILITY", "POSITION", "EMAIL_ID"]) {
+    assert.equal(gone in r, false, `${gone} is no longer written`);
+  }
+  for (const col of ["CANDIDATE_ID", "INTERNAL_JOB_ID", "VMS_JOB_ID", "PROFESSION", "PARENT_CLIENT_NAME", "FACILITY_NAME", "SPECIALTY", "CANDIDATE_EMAIL"]) {
+    assert.equal(col in r, true, `${col} is written`);
+  }
 });
 
 test("sheet formulas: FINAL BILL RATE, MARGIN, DELIVERY VALUE, DAYS WORKED", () => {
@@ -80,13 +88,12 @@ test("Full Time rows get no hourly formulas", () => {
   assert.equal(f.CALCULATED_MARGIN, null);
 });
 
-test("Canada: ENTITY/CURRENCY, own TYPE, FINAL_PAY_RATE = Loaded Cost, FINAL_COST = x1.08", () => {
+test("Canada: ENTITY, own TYPE, FINAL_PAY_RATE = Loaded Cost, FINAL_COST = x1.08", () => {
   const r = m.mapCeipalRecordToRow(
     { ...REC, ClientBillRate: "CAD58", NetBillRate: "CAD58", PayRateSalary: "CAD40", LoadedCost: "CAD47.84", PerDiemHour: "CAD0.00", TaxTerms: "T4", VMSMSPFee: "", State: "Ontario" },
     { todayIso: "2026-11-18" }
   );
   assert.equal(r.ENTITY, "CANADA");
-  assert.equal(r.CURRENCY, "CAD");
   assert.equal(r.TYPE, "T4");
   assert.equal(r.LOCATION, "ON");
   assert.equal(r.FINAL_PAY_RATE, 47.84);
@@ -97,7 +104,6 @@ test("Canada: ENTITY/CURRENCY, own TYPE, FINAL_PAY_RATE = Loaded Cost, FINAL_COS
 test("Health rows keep the Systems formula and ENTITY HEALTH", () => {
   const r = m.mapCeipalRecordToRow({ ...REC, Client: "Quest Diagnostics", SKUNumber: "H134224_H14493" });
   assert.equal(r.ENTITY, "HEALTH");
-  assert.equal(r.CURRENCY, "USD");
   assert.equal(r.FINAL_PAY_RATE, 23.94);
 });
 
@@ -111,13 +117,24 @@ test("classification tells the three businesses apart", () => {
 
 test("placement status rules", () => {
   const st = (o, s, e) => m.derivePlacementStatus({ ...REC, NotJoinedReason: "", ...o }, s, e, "2026-11-18");
-  assert.equal(st({ PlacementStatus: "Active", ProfileStatus: "Placed", EndReason: "" }, "2026-01-05", null), "STARTED/ PLACED");
-  assert.equal(st({ PlacementStatus: "Active", ProfileStatus: "Placed", EndReason: "" }, "2026-12-01", null), "ONBOARDING");
+  const active = { PlacementStatus: "Active", EndReason: "" };
+  assert.equal(st({ ...active, ProfileStatus: "Placed" }, "2026-01-05", null), "STARTED");
+  assert.equal(st({ ...active, ProfileStatus: "Placed" }, "2026-12-01", null), "BOOKED");
+  assert.equal(st({ ...active, ProfileStatus: "Booked/Confirmed" }, "2026-01-05", null), "BOOKED");
+  assert.equal(st({ ...active, ProfileStatus: "Booked / Confirmed" }, "2026-12-01", null), "BOOKED");
+  assert.equal(st({ ...active, ProfileStatus: "Not Joined" }, "2026-01-05", null), "DID NOT START");
   assert.equal(st({ EndReason: "Did Not Start/Back-Out - Candidate Declined Offer" }, "2026-01-05", "2026-01-05"), "DID NOT START");
   // Same-day end with a Termination reason is <30, not DNS.
-  assert.equal(st({ EndReason: "Termination - Candidate Resigned" }, "2026-10-26", "2026-10-26"), "TERMINATED<30 DAYS");
-  assert.equal(st({ EndReason: "Termination - Contract Ended" }, "2026-08-17", "2026-09-16"), "TERMINATED<30 DAYS");
-  assert.equal(st({ EndReason: "Termination - Contract Ended" }, "2026-08-17", "2026-09-25"), "TERMINATED");
+  assert.equal(st({ EndReason: "Termination - Candidate Resigned" }, "2026-10-26", "2026-10-26"), "ENDED<30");
+  assert.equal(st({ EndReason: "Termination - Contract Ended" }, "2026-08-17", "2026-09-15"), "ENDED<30");
+  // Exactly 30 days is ENDED, as in the Health deal sheet.
+  assert.equal(st({ EndReason: "Termination - Contract Ended" }, "2026-08-17", "2026-09-16"), "ENDED");
+  assert.equal(st({ EndReason: "Termination - Contract Ended" }, "2026-08-17", "2026-09-25"), "ENDED");
+  assert.equal(st({ ...active, ProfileStatus: "Terminated" }, "2026-08-17", "2026-08-20"), "ENDED<30");
+  // Anything else is stored exactly as CEIPAL sends it.
+  assert.equal(st({ ...active, ProfileStatus: "Offer Accepted" }, "2026-01-05", null), "Offer Accepted");
+  assert.equal(st({ PlacementStatus: "Inactive", ProfileStatus: "On Hold", EndReason: "Termination - Contract Ended" }, "2026-01-05", "2026-01-10"), "On Hold");
+  assert.equal(st({ ...active, ProfileStatus: "" }, "2026-01-05", null), null);
 });
 
 test("value parsing edge cases", () => {

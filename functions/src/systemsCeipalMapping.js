@@ -241,32 +241,38 @@ function classifyCeipalRecord(rec) {
 const DNS_REASON_RE = /did not start|back[- ]?out|\bdns\b|no show|declin/i;
 
 /**
- * CS_TABLE_RUNRATE PLACEMENT_STATUS from CEIPAL's two status fields plus the dates/reasons.
- *
- * DID NOT START is decided by the reason, never by the dates: a "Termination - ..." row whose end
- * date equals its start date is TERMINATED<30 DAYS in the runrate sheet, not DNS. The End Reason
- * wins over a stale Not Joined Reason left on the same placement. TERMINATED<30 DAYS includes
- * exactly 30 days (08/17 -> 09/16 is <30 in the sheet).
- * Replayed against the 2026-11-17 export: 873/901 rows agree with CS_TABLE_RUNRATE before this rule,
- * the remaining gaps are rows the sheet never updated (still STARTED after CEIPAL ended them).
+ * PLACEMENT_STATUS in the Health deal sheet vocabulary, from CEIPAL's ProfileStatus (2026-12-10):
+ *   Placed           -> STARTED (BOOKED while the start date is still in the future)
+ *   Booked/Confirmed -> BOOKED
+ *   Not Joined       -> DID NOT START
+ *   Project Ended / Terminated -> ENDED, or ENDED<30 when END_DATE - START_DATE < 30 days (Health's rule:
+ *                       exactly 30 days is ENDED); a Did-Not-Start / Back-Out End Reason makes it
+ *                       DID NOT START instead
+ * Any other ProfileStatus is stored exactly as the API sends it (user, 2026-12-10).
  */
 function derivePlacementStatus(rec, startDate, endDate, todayIso) {
-  const placementStatus = (str(rec.PlacementStatus) || "").toLowerCase();
-  const profileStatus = (str(rec.ProfileStatus) || "").toLowerCase();
-  const endReason = str(rec.EndReason);
-  const dns = endReason
-    ? DNS_REASON_RE.test(endReason)
-    : DNS_REASON_RE.test(str(rec.NotJoinedReason) || "") || profileStatus === "not joined";
+  const raw = str(rec.ProfileStatus);
+  const profileStatus = (raw || "").toLowerCase().replace(/\s+/g, " ");
 
-  const ended = profileStatus === "project ended" || placementStatus === "inactive";
-  if (ended || dns) {
-    if (dns) return "DID NOT START";
+  if (profileStatus === "not joined") return "DID NOT START";
+
+  if (profileStatus === "project ended" || profileStatus === "terminated") {
+    const endReason = str(rec.EndReason);
+    const dnsReason = endReason
+      ? DNS_REASON_RE.test(endReason)
+      : DNS_REASON_RE.test(str(rec.NotJoinedReason) || "");
+    if (dnsReason) return "DID NOT START";
     const days = daysBetween(startDate, endDate);
-    if (days != null && days <= 30) return "TERMINATED<30 DAYS";
-    return "TERMINATED";
+    return days != null && days < 30 ? "ENDED<30" : "ENDED";
   }
-  if (startDate && todayIso && startDate > todayIso) return "ONBOARDING";
-  return "STARTED/ PLACED";
+
+  if (/^booked ?\/ ?confirmed$/.test(profileStatus)) return "BOOKED";
+
+  if (profileStatus === "placed") {
+    return startDate && todayIso && startDate > todayIso ? "BOOKED" : "STARTED";
+  }
+
+  return raw;
 }
 
 // ---------------------------------------------------------------- formulas
@@ -362,7 +368,7 @@ function mapCeipalRecordToRow(rec, opts = {}) {
 
   return {
     PLACEMENT_ID: str(rec.PlacementCode),
-    CEIPAL_APPLICANT_ID: rec.ApplicantId == null || rec.ApplicantId === "" ? null : Number(rec.ApplicantId) || null,
+    CANDIDATE_ID: rec.ApplicantId == null || rec.ApplicantId === "" ? null : Number(rec.ApplicantId) || null,
     PLACEMENT_TYPE: ft ? "FT" : placementType ? "CT" : null,
     PLACEMENT_STATUS: derivePlacementStatus(rec, start, end, todayIso),
     CEIPAL_PLACEMENT_STATUS: str(rec.PlacementStatus),
@@ -373,19 +379,17 @@ function mapCeipalRecordToRow(rec, opts = {}) {
     TENTATIVE_START_DATE: parseCeipalDate(rec.TentativeStartDate).date,
     EFFECTIVE_DATE: parseCeipalDate(rec.EffectiveDate).date,
     SUBMISSION_DATE: parseCeipalDate(rec.SubmittedOn).dateTime,
-    CEIPAL_MODIFIED_ON: parseCeipalDate(rec.ModifiedOn).dateTime,
     CANDIDATE_NAME: str(rec.ApplicantName),
-    EMAIL_ID: str(rec.Email) ? str(rec.Email).toLowerCase() : null,
-    CANDIDATE_NO: formatPhone(rec.MobileNumber),
+    CANDIDATE_EMAIL: str(rec.Email) ? str(rec.Email).toLowerCase() : null,
+    CELL_PHONE: formatPhone(rec.MobileNumber),
     RECRUITER: personName(rec.RecruiterSalesExecutive),
     RECRUITER_EMAIL_ID: str(rec.RecruiterSalesExecutiveEmailId)
       ? str(rec.RecruiterSalesExecutiveEmailId).toLowerCase()
       : null,
-    CEIPAL_RECRUITER_EMP_NO: str(rec.SubmittedByRecruiterEmployeeID),
     SKU_NUMBER: str(rec.SKUNumber),
     PAYLOCITY_ID: str(rec.PaylocityID),
-    JOB_CODE: str(rec.JobCode),
-    CLIENT_JOB_ID: str(rec.ClientJobID),
+    INTERNAL_JOB_ID: str(rec.JobCode),
+    VMS_JOB_ID: str(rec.ClientJobID),
     PAY_TYPE: str(rec.PayType),
     INV_CYC_TO_CLT: mapLookup(INVOICE_FREQUENCY_TO_CYCLE, rec.InvoiceFrequency),
     CLT_PYMT_TERM: (() => {
@@ -393,11 +397,11 @@ function mapCeipalRecordToRow(rec, opts = {}) {
       return t ? `NET ${t.replace(/net\s*/i, "").trim()}`.toUpperCase() : null;
     })(),
     VENDOR_INV_CYC_PAYMT_TERMS: str(rec.PayrollCycle) ? str(rec.PayrollCycle).toUpperCase() : null,
-    POSITION: str(rec.JobTitle),
+    SPECIALTY: str(rec.JobTitle),
     MSP: str(rec.MSP),
-    CLIENT: str(rec.Client),
+    PARENT_CLIENT_NAME: str(rec.Client),
     JOBDIVA_CLIENT_NAME: str(rec.Client),
-    END_CLIENT_OR_FACILITY: str(rec.EndClient),
+    FACILITY_NAME: str(rec.EndClient),
     CLIENT_TYPE: mapLookup(CLIENT_CATEGORY_TO_CLIENT_TYPE, rec.ClientCategory),
     TYPE: type,
     CITY_ZIPCODE: city && zipNorm ? `${city}, ${zipNorm}` : city || zipNorm || null,
@@ -421,13 +425,17 @@ function mapCeipalRecordToRow(rec, opts = {}) {
     ONSITE_GROUP_HEAD: personName(rec.OnsiteClientHead),
     DELIVERY_POC: personName(rec.DirectorSrDirector) || personName(rec.AccountManager),
     BO_OR_END_REASON: str(rec.EndReason) || str(rec.NotJoinedReason),
-    CATEG_OF_POS: category,
+    PROFESSION: category,
     PLACEMENT_INDUSTRY: category === "IT" ? "IT" : category === "LI" ? "LI" : category ? "Non-IT" : null,
     ENTITY: entity,
-    CURRENCY: entity === "CANADA" || isCad(rec.ClientBillRate) ? "CAD" : "USD",
     // CEIPAL's own margin (Bill - Pay), the Health MARGIN convention; GP_PERCENTAGE = Profit Margin%.
     MARGIN: type === "FT" || payRate == null || billRate == null ? null : round(billRate - payRate, 6),
     GP_PERCENTAGE: profitMargin == null ? null : round(profitMargin, 2),
+    // "__" fields are used by the sync but never written to BigQuery (columns dropped 2026-12-10):
+    // ModifiedOn picks the newest copy of a placement within a run; the CEIPAL recruiter emp no is the
+    // RECRUITER_EMP_NO fallback when Google Workspace has no match.
+    __CEIPAL_MODIFIED_ON: parseCeipalDate(rec.ModifiedOn).dateTime,
+    __CEIPAL_RECRUITER_EMP_NO: str(rec.SubmittedByRecruiterEmployeeID),
     // CEIPAL's own hierarchy, kept as the fallback when the Google Workspace chain has no match.
     __CEIPAL_HIERARCHY: {
       ACCOUNT_MANAGER: personName(rec.AccountManager),

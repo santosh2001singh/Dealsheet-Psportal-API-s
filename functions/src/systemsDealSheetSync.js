@@ -28,7 +28,7 @@ const { buildSequenceOptionsForTable } = require("./contractIdFormat");
 const HIERARCHY_FIELDS = DEAL_RECRUITER_HIERARCHY_TARGETS.flatMap((t) => [t.column, t.empNoColumn]);
 
 /** Columns that never trigger an append: they change without the placement changing. */
-const COMPARE_IGNORE = new Set(["CEIPAL_MODIFIED_ON"]);
+const COMPARE_IGNORE = new Set();
 
 /** CEIPAL hierarchy columns used when the Workspace chain has nothing for that role. */
 const CEIPAL_HIERARCHY_FALLBACK_COLUMNS = ["ACCOUNT_MANAGER", "ASSOCIATE_AM", "RM", "TEAM_LEAD", "ATL"];
@@ -77,7 +77,6 @@ function stampRow(row) {
     ID: randomUUID(),
     LAST_UPDATED: nowDateTime(),
     UPDATED_BY: "CEIPAL_SYNC",
-    DATA_SOURCE: "CEIPAL",
   };
 }
 
@@ -99,7 +98,7 @@ async function applyRecruiterHierarchy(rows, deps) {
     return {
       PLACEMENT_ID: r.PLACEMENT_ID,
       ASSIGNMENT_RECRUITER_EMAIL: r.RECRUITER_EMAIL_ID,
-      RECRUITER_EMP_NO: emp ?? r.CEIPAL_RECRUITER_EMP_NO ?? null,
+      RECRUITER_EMP_NO: emp ?? r.__CEIPAL_RECRUITER_EMP_NO ?? null,
       NEW_HIRE_DATE: null,
     };
   });
@@ -112,7 +111,7 @@ async function applyRecruiterHierarchy(rows, deps) {
         row.RECRUITER_EMP_NO = empNo;
         stats.empNoFromWorkspace++;
       } else {
-        row.RECRUITER_EMP_NO = row.CEIPAL_RECRUITER_EMP_NO ?? null;
+        row.RECRUITER_EMP_NO = row.__CEIPAL_RECRUITER_EMP_NO ?? null;
       }
     }
     const chain = chains.get(row.PLACEMENT_ID);
@@ -244,7 +243,7 @@ async function processRecords(records, ctx, d) {
       continue;
     }
     const prev = mappedByCode.get(row.PLACEMENT_ID);
-    if (!prev || String(row.CEIPAL_MODIFIED_ON ?? "") >= String(prev.CEIPAL_MODIFIED_ON ?? "")) {
+    if (!prev || String(row.__CEIPAL_MODIFIED_ON ?? "") >= String(prev.__CEIPAL_MODIFIED_ON ?? "")) {
       mappedByCode.set(row.PLACEMENT_ID, row);
     }
   }
@@ -281,7 +280,7 @@ async function processRecords(records, ctx, d) {
 
   const toWrite = rows.map((r) => {
     const out = stampRow(r);
-    delete out.__CEIPAL_HIERARCHY;
+    for (const k of Object.keys(out)) if (k.startsWith("__")) delete out[k];
     return out;
   });
   if (dryRun) return { stats, sample: toWrite.slice(0, 3) };
