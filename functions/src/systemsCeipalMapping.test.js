@@ -52,10 +52,10 @@ test("maps the API sample record to the CS_TABLE_RUNRATE columns", () => {
   assert.equal(r.MARGIN, 8, "MARGIN = CEIPAL Bill - Pay");
   assert.equal(r.__CEIPAL_RECRUITER_EMP_NO, "CY1726");
   for (const gone of ["CEIPAL_RECRUITER_EMP_NO", "CEIPAL_MODIFIED_ON", "DATA_SOURCE", "CEIPAL_APPLICANT_ID", "JOB_CODE",
-    "CLIENT_JOB_ID", "CATEG_OF_POS", "CLIENT", "END_CLIENT_OR_FACILITY", "POSITION", "EMAIL_ID"]) {
+    "CLIENT_JOB_ID", "CATEG_OF_POS", "CLIENT", "END_CLIENT_OR_FACILITY", "POSITION", "EMAIL_ID", "RECRUITER", "RECRUITER_EMAIL_ID"]) {
     assert.equal(gone in r, false, `${gone} is no longer written`);
   }
-  for (const col of ["CANDIDATE_ID", "INTERNAL_JOB_ID", "VMS_JOB_ID", "PROFESSION", "PARENT_CLIENT_NAME", "FACILITY_NAME", "SPECIALTY", "CANDIDATE_EMAIL"]) {
+  for (const col of ["CANDIDATE_ID", "INTERNAL_JOB_ID", "VMS_JOB_ID", "PROFESSION", "PARENT_CLIENT_NAME", "FACILITY_NAME", "SPECIALTY", "CANDIDATE_EMAIL", "ASSIGNMENT_RECRUITER", "ASSIGNMENT_RECRUITER_EMAIL"]) {
     assert.equal(col in r, true, `${col} is written`);
   }
 });

@@ -102,14 +102,14 @@ async function applyRecruiterHierarchy(rows, deps) {
   const stats = { workspaceMatched: 0, ceipalFallbackCells: 0, empNoFromWorkspace: 0 };
   if (rows.length === 0) return stats;
 
-  const emails = [...new Set(rows.map((r) => r.RECRUITER_EMAIL_ID).filter(Boolean))];
+  const emails = [...new Set(rows.map((r) => r.ASSIGNMENT_RECRUITER_EMAIL).filter(Boolean))];
   const directory = emails.length > 0 ? await deps.fetchEmployeeDirectoryByEmails(emails) : new Map();
 
   const pseudo = rows.map((r) => {
-    const emp = directory.get(r.RECRUITER_EMAIL_ID)?.employeeId ?? null;
+    const emp = directory.get(r.ASSIGNMENT_RECRUITER_EMAIL)?.employeeId ?? null;
     return {
       PLACEMENT_ID: r.PLACEMENT_ID,
-      ASSIGNMENT_RECRUITER_EMAIL: r.RECRUITER_EMAIL_ID,
+      ASSIGNMENT_RECRUITER_EMAIL: r.ASSIGNMENT_RECRUITER_EMAIL,
       RECRUITER_EMP_NO: emp ?? r.__CEIPAL_RECRUITER_EMP_NO ?? null,
       NEW_HIRE_DATE: null,
     };
@@ -117,7 +117,7 @@ async function applyRecruiterHierarchy(rows, deps) {
   const chains = await deps.fetchDealRecruiterHierarchyByPlacementId(pseudo, { currentChain: true });
 
   for (const row of rows) {
-    const empNo = directory.get(row.RECRUITER_EMAIL_ID)?.employeeId ?? null;
+    const empNo = directory.get(row.ASSIGNMENT_RECRUITER_EMAIL)?.employeeId ?? null;
     if (row.RECRUITER_EMP_NO == null || row.RECRUITER_EMP_NO === "") {
       if (empNo) {
         row.RECRUITER_EMP_NO = empNo;

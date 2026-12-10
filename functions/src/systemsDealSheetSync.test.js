@@ -171,7 +171,7 @@ test("one 'all' run (the only Systems trigger): new placement inserted, changed 
   assert.equal(s.appends, 1);
   const appended = run.written.find((r) => r.PLACEMENT_ID === "PLC-1");
   const inserted = run.written.find((r) => r.PLACEMENT_ID === "PLC-NEW");
-  assert.equal(appended.RECRUITER, "Rec Two");
+  assert.equal(appended.ASSIGNMENT_RECRUITER, "Rec Two");
   assert.equal(appended.CONTRACT_ID, oldRow.CONTRACT_ID, "the appended row keeps the placement's contract id");
   assert.notEqual(appended.ID, oldRow.ID, "a new line, not an overwrite");
   assert.ok(run.stored.includes(oldRow), "the old row is untouched");

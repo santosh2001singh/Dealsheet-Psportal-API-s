@@ -382,8 +382,9 @@ function mapCeipalRecordToRow(rec, opts = {}) {
     CANDIDATE_NAME: str(rec.ApplicantName),
     CANDIDATE_EMAIL: str(rec.Email) ? str(rec.Email).toLowerCase() : null,
     CELL_PHONE: formatPhone(rec.MobileNumber),
-    RECRUITER: personName(rec.RecruiterSalesExecutive),
-    RECRUITER_EMAIL_ID: str(rec.RecruiterSalesExecutiveEmailId)
+    // Health names (renamed 2026-12-10, were RECRUITER / RECRUITER_EMAIL_ID).
+    ASSIGNMENT_RECRUITER: personName(rec.RecruiterSalesExecutive),
+    ASSIGNMENT_RECRUITER_EMAIL: str(rec.RecruiterSalesExecutiveEmailId)
       ? str(rec.RecruiterSalesExecutiveEmailId).toLowerCase()
       : null,
     SKU_NUMBER: str(rec.SKUNumber),

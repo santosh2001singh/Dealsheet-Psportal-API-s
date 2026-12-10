@@ -67,3 +67,11 @@ ALTER TABLE `cynetdatabase.rr_project_data.all_CS_data_runrate` RENAME COLUMN EM
 -- numeric CLIENT_ID). Renaming only; the column was backed up by the bkp_20261210_email_* copies just above.
 ALTER TABLE `cynetdatabase.rr_project_data.cynet_systems_deal_sheet` RENAME COLUMN CLIENT_ID TO VMS_JOB_ID;
 ALTER TABLE `cynetdatabase.rr_project_data.all_CS_data_runrate` RENAME COLUMN CLIENT_ID TO VMS_JOB_ID;
+
+-- 2026-12-10 (later, user): recruiter columns take the Health names too.
+ALTER TABLE `cynetdatabase.rr_project_data.cynet_systems_deal_sheet`
+  RENAME COLUMN RECRUITER TO ASSIGNMENT_RECRUITER,
+  RENAME COLUMN RECRUITER_EMAIL_ID TO ASSIGNMENT_RECRUITER_EMAIL;
+ALTER TABLE `cynetdatabase.rr_project_data.all_CS_data_runrate`
+  RENAME COLUMN RECRUITER TO ASSIGNMENT_RECRUITER,
+  RENAME COLUMN RECRUITER_EMAIL_ID TO ASSIGNMENT_RECRUITER_EMAIL;
