@@ -117,6 +117,42 @@ test("unchanged placement appends nothing; a CEIPAL change appends and carries m
   assert.ok(s2.changedColumnCounts.PAY_RATE >= 1);
 });
 
+test("columns added to the table (e.g. by the RR dashboard) are carried on appends and never cause one", async () => {
+  const first = deps({ records: [base] });
+  await runSystemsDealSheetSync({ mode: "insert", todayIso: "2026-11-18" }, first.d);
+  // The dashboard added MOVE_RUNRATE / IS_EXTENSION / EDIT_DATE: SELECT * now returns them too.
+  const stored = {
+    ...first.written[0],
+    MOVE_RUNRATE: "YES",
+    IS_EXTENSION: false,
+    EDIT_DATE: { value: "2026-12-01T10:00:00.000Z" },
+  };
+
+  const same = deps({ records: [base], latest: [stored] });
+  const s1 = await runSystemsDealSheetSync({ mode: "update", todayIso: "2026-11-18" }, same.d);
+  assert.equal(s1.appends, 0, "an extra table column is not a change");
+
+  const changed = deps({ records: [{ ...base, PayRateSalary: "$32" }], latest: [stored] });
+  const s2 = await runSystemsDealSheetSync({ mode: "update", todayIso: "2026-11-18" }, changed.d);
+  assert.equal(s2.appends, 1);
+  const r = changed.written[0];
+  assert.equal(r.MOVE_RUNRATE, "YES");
+  assert.equal(r.IS_EXTENSION, false);
+  assert.equal(r.EDIT_DATE, "2026-12-01T10:00:00.000Z");
+});
+
+test("a mapped column missing from the table (renamed/dropped) is skipped, not an endless append", async () => {
+  const first = deps({ records: [base] });
+  await runSystemsDealSheetSync({ mode: "insert", todayIso: "2026-11-18" }, first.d);
+  const stored = { ...first.written[0] };
+  delete stored.CELL_PHONE; // as if the column were renamed in BigQuery
+
+  const run = deps({ records: [{ ...base, MobileNumber: "6153007453" }], latest: [stored] });
+  const s = await runSystemsDealSheetSync({ mode: "update", todayIso: "2026-11-18" }, run.d);
+  assert.equal(s.appends, 0, "no append for a column the table does not have");
+  assert.equal(s.columnsNotInTable.CELL_PHONE, 1, "reported for the run log");
+});
+
 test("dry run writes nothing", async () => {
   const { d, written } = deps({ records: [base] });
   const s = await runSystemsDealSheetSync({ mode: "all", dryRun: true, todayIso: "2026-11-18" }, d);

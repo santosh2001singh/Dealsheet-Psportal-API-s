@@ -57,12 +57,24 @@ function comparable(v) {
   return s;
 }
 
-/** CEIPAL-owned columns whose values differ between the mapped row and the latest stored row. */
-function diffCeipalColumns(mapped, latest) {
+/**
+ * CEIPAL-owned columns whose values differ between the mapped row and the latest stored row.
+ *
+ * Only columns the table actually has are compared (the latest row comes from SELECT *, so its keys
+ * are the table's columns). A mapped column missing from the table (renamed or dropped there) is
+ * never written (the load job ignores unknown values), so comparing it would report a change on
+ * every run and append a new row for every placement. Such columns are collected in `missing`
+ * instead, for the run log. Columns added to the table but not mapped are simply carried forward.
+ */
+function diffCeipalColumns(mapped, latest, missing) {
   const changed = [];
   for (const [k, v] of Object.entries(mapped)) {
     if (k.startsWith("__") || COMPARE_IGNORE.has(k)) continue;
-    if (comparable(v) !== comparable(latest?.[k])) changed.push(k);
+    if (!latest || !Object.prototype.hasOwnProperty.call(latest, k)) {
+      if (missing) missing.add(k);
+      continue;
+    }
+    if (comparable(v) !== comparable(latest[k])) changed.push(k);
   }
   return changed;
 }
@@ -225,7 +237,7 @@ async function processRecords(records, ctx, d) {
   const stats = {
     fetched: records.length, systems: 0, health: 0, canada: 0, excluded: 0, invalid: 0,
     repeatedInRun: 0, alreadyInTable: 0, inserts: 0, appends: 0, contractIdsNeeded: 0,
-    contractIdsMinted: 0, written: 0, changedColumnCounts: {}, hierarchy: {},
+    contractIdsMinted: 0, written: 0, changedColumnCounts: {}, hierarchy: {}, columnsNotInTable: {},
   };
 
   const mappedByCode = new Map();
@@ -261,7 +273,9 @@ async function processRecords(records, ctx, d) {
       continue;
     }
     if (mode === "insert") continue;
-    const changed = diffCeipalColumns(mapped, latest);
+    const missing = new Set();
+    const changed = diffCeipalColumns(mapped, latest, missing);
+    for (const c of missing) stats.columnsNotInTable[c] = (stats.columnsNotInTable[c] ?? 0) + 1;
     if (changed.length === 0) continue;
     for (const c of changed) stats.changedColumnCounts[c] = (stats.changedColumnCounts[c] ?? 0) + 1;
     const carried = {};
@@ -270,6 +284,12 @@ async function processRecords(records, ctx, d) {
   }
   stats.inserts = inserts.length;
   stats.appends = appends.length;
+  const notInTable = Object.keys(stats.columnsNotInTable);
+  if (notInTable.length > 0) {
+    logError(
+      `[systems sync] mapped columns missing from ${config.systems.dealSheetTableId}, not written or compared: ${notInTable.join(", ")}`
+    );
+  }
 
   const rows = [...inserts, ...appends];
   if (rows.length === 0) return { stats, sample: [] };
@@ -336,7 +356,7 @@ async function runSystemsDealSheetSync(opts = {}, deps = {}) {
     completedCycle: false, stoppedBy: null, recordCount: null,
     fetched: 0, systems: 0, health: 0, canada: 0, excluded: 0, invalid: 0, repeatedInRun: 0,
     alreadyInTable: 0, inserts: 0, appends: 0, contractIdsNeeded: 0, contractIdsMinted: 0,
-    written: 0, changedColumnCounts: {}, hierarchy: {},
+    written: 0, changedColumnCounts: {}, hierarchy: {}, columnsNotInTable: {},
   };
   const ctx = { mode, dryRun, todayIso, seenInRun: new Set() };
   const samples = [];
