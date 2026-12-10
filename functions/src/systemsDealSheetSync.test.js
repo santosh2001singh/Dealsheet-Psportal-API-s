@@ -153,6 +153,31 @@ test("a mapped column missing from the table (renamed/dropped) is skipped, not a
   assert.equal(s.columnsNotInTable.CELL_PHONE, 1, "reported for the run log");
 });
 
+test("one 'all' run (the only Systems trigger): new placement inserted, changed placement appended, old rows kept", async () => {
+  const first = deps({ records: [base] });
+  await runSystemsDealSheetSync({ mode: "insert", todayIso: "2026-11-18" }, first.d);
+  const oldRow = { ...first.written[0] };
+
+  const run = deps({
+    records: [
+      { ...base, RecruiterSalesExecutive: "Rec Two", RecruiterSalesExecutiveEmailId: "rec2@cynetsystems.com" },
+      { ...base, PlacementCode: "PLC-NEW" },
+    ],
+    latest: [oldRow],
+    nextSeq: 2000, // the real allocator floors at the table max; this fake just starts higher
+  });
+  const s = await runSystemsDealSheetSync({ mode: "all", todayIso: "2026-11-18" }, run.d);
+  assert.equal(s.inserts, 1);
+  assert.equal(s.appends, 1);
+  const appended = run.written.find((r) => r.PLACEMENT_ID === "PLC-1");
+  const inserted = run.written.find((r) => r.PLACEMENT_ID === "PLC-NEW");
+  assert.equal(appended.RECRUITER, "Rec Two");
+  assert.equal(appended.CONTRACT_ID, oldRow.CONTRACT_ID, "the appended row keeps the placement's contract id");
+  assert.notEqual(appended.ID, oldRow.ID, "a new line, not an overwrite");
+  assert.ok(run.stored.includes(oldRow), "the old row is untouched");
+  assert.ok(inserted.CONTRACT_ID && inserted.CONTRACT_ID !== oldRow.CONTRACT_ID, "a new placement gets its own id");
+});
+
 test("dry run writes nothing", async () => {
   const { d, written } = deps({ records: [base] });
   const s = await runSystemsDealSheetSync({ mode: "all", dryRun: true, todayIso: "2026-11-18" }, d);
