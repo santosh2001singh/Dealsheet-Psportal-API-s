@@ -39,7 +39,7 @@ test("maps the API sample record to the CS_TABLE_RUNRATE columns", () => {
   assert.equal(r.CLIENT_TYPE, "SI");
   assert.equal(r.INV_CYC_TO_CLT, "Monthly");
   assert.equal(r.CLT_PYMT_TERM, "NET 45");
-  assert.equal(r.LOCATION, "KY");
+  assert.equal(r.CLIENT_STATE, "KY");
   assert.equal(r.CITY_ZIPCODE, "42021");
   assert.equal(r.PASSTHROUGH, "N");
   assert.equal(r.VISA_STATUS, "U.S. Citizen");
@@ -52,10 +52,10 @@ test("maps the API sample record to the CS_TABLE_RUNRATE columns", () => {
   assert.equal(r.MARGIN, 8, "MARGIN = CEIPAL Bill - Pay");
   assert.equal(r.__CEIPAL_RECRUITER_EMP_NO, "CY1726");
   for (const gone of ["CEIPAL_RECRUITER_EMP_NO", "CEIPAL_MODIFIED_ON", "DATA_SOURCE", "CEIPAL_APPLICANT_ID", "JOB_CODE",
-    "CLIENT_JOB_ID", "CATEG_OF_POS", "CLIENT", "END_CLIENT_OR_FACILITY", "POSITION", "EMAIL_ID", "RECRUITER", "RECRUITER_EMAIL_ID"]) {
+    "CLIENT_JOB_ID", "CATEG_OF_POS", "CLIENT", "END_CLIENT_OR_FACILITY", "POSITION", "EMAIL_ID", "RECRUITER", "RECRUITER_EMAIL_ID", "LOCATION"]) {
     assert.equal(gone in r, false, `${gone} is no longer written`);
   }
-  for (const col of ["CANDIDATE_ID", "INTERNAL_JOB_ID", "VMS_JOB_ID", "PROFESSION", "PARENT_CLIENT_NAME", "FACILITY_NAME", "SPECIALTY", "CANDIDATE_EMAIL", "ASSIGNMENT_RECRUITER", "ASSIGNMENT_RECRUITER_EMAIL"]) {
+  for (const col of ["CANDIDATE_ID", "INTERNAL_JOB_ID", "VMS_JOB_ID", "PROFESSION", "PARENT_CLIENT_NAME", "FACILITY_NAME", "SPECIALTY", "CANDIDATE_EMAIL", "ASSIGNMENT_RECRUITER", "ASSIGNMENT_RECRUITER_EMAIL", "CLIENT_STATE"]) {
     assert.equal(col in r, true, `${col} is written`);
   }
 });
@@ -95,7 +95,7 @@ test("Canada: ENTITY, own TYPE, FINAL_PAY_RATE = Loaded Cost, FINAL_COST = x1.08
   );
   assert.equal(r.ENTITY, "CANADA");
   assert.equal(r.TYPE, "T4");
-  assert.equal(r.LOCATION, "ON");
+  assert.equal(r.CLIENT_STATE, "ON");
   assert.equal(r.FINAL_PAY_RATE, 47.84);
   assert.equal(r.FINAL_COST, 51.6672);
   assert.equal(r.FINAL_BILL_RATE, 58);
@@ -141,11 +141,22 @@ test("value parsing edge cases", () => {
   assert.equal(m.mspFeeFraction("5% of the Bill rate"), 0.05);
   assert.equal(m.mspFeeFraction("2.11 %"), 0.0211);
   assert.equal(m.mspFeeFraction(""), 0);
+  // A bare number is CEIPAL's fraction, kept as is (PLC-9988 "0.02" = 2%; "0.0275" = 2.75%).
+  assert.equal(m.mspFeeFraction("0.02"), 0.02);
+  assert.equal(m.mspFeeFraction("0.0275"), 0.0275);
+  assert.equal(m.mspFeeFraction("0.0596"), 0.0596);
+  assert.equal(m.mspFeeFraction(0.025), 0.025);
+  // "%" text is a percent; so is a bare number too big to be a fee fraction.
+  assert.equal(m.mspFeeFraction("7.99%"), 0.0799);
+  assert.equal(m.mspFeeFraction("2"), 0.02);
+  assert.equal(m.mspFeeFraction("0.75"), 0.0075);
+  assert.equal(m.mspFeeFraction("0"), 0);
+  assert.equal(m.mspFeeFraction("NA"), 0);
   assert.equal(m.money("$185,000"), 185000);
   assert.equal(m.money("CAD47.84"), 47.84);
   assert.equal(m.parseCeipalDate("0000-00-00").date, null);
   assert.equal(m.parseCeipalDate("12/31/69").date, null);
   assert.equal(m.personName("Mayank Ahuja (Inactive User)"), "Mayank Ahuja");
   assert.equal(m.stateCode("New York"), "NY");
-  assert.equal(m.mapCeipalRecordToRow({ ...REC, State: "", CityState: "Texas" }).LOCATION, "TX");
+  assert.equal(m.mapCeipalRecordToRow({ ...REC, State: "", CityState: "Texas" }).CLIENT_STATE, "TX");
 });

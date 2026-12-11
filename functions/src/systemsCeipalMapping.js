@@ -136,12 +136,24 @@ function isCad(v) {
   return typeof v === "string" && /CAD/i.test(v);
 }
 
-/** First number in a free-text fee ("3%", "2.11 %", "5% of the Bill rate") as a fraction. */
+/**
+ * CEIPAL "VMS/MSP Fee" stored as CEIPAL sends it, as a fraction (2.75% = 0.0275), like Cynet Health:
+ *   - a bare number is already a fraction and is kept as is: "0.0275" -> 0.0275, "0.02" -> 0.02;
+ *   - text with a "%" sign is a percent: "7.99%", "2.11 %", "5% of the Bill rate" -> / 100;
+ *   - a bare number of 0.1 or more cannot be a fee fraction (fees are 0-10%), so it is read as a
+ *     percent too: "2" -> 0.02, "0.75" -> 0.0075 (otherwise FINAL BILL RATE would collapse).
+ * No rounding, so the stored fee is exactly CEIPAL's. Until 2026-12-11 every number was divided
+ * by 100 and rounded to 4 decimals, so "0.0275" was stored as 0.0003.
+ */
 function mspFeeFraction(v) {
   if (v == null) return 0;
-  if (typeof v === "number") return Number.isFinite(v) ? round(v / 100, 4) : 0;
-  const m = String(v).replace(/\$/g, "").match(/(\d+(?:\.\d+)?)/);
-  return m ? round(Number(m[1]) / 100, 4) : 0;
+  const text = String(v);
+  const m = text.replace(/\$/g, "").match(/(\d+(?:\.\d+)?)/);
+  if (!m) return 0;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return 0;
+  const isPercent = text.includes("%") || n >= 0.1;
+  return isPercent ? Number((n / 100).toPrecision(12)) : n;
 }
 
 function round(n, digits = 2) {
@@ -406,7 +418,8 @@ function mapCeipalRecordToRow(rec, opts = {}) {
     CLIENT_TYPE: mapLookup(CLIENT_CATEGORY_TO_CLIENT_TYPE, rec.ClientCategory),
     TYPE: type,
     CITY_ZIPCODE: city && zipNorm ? `${city}, ${zipNorm}` : city || zipNorm || null,
-    LOCATION: stateCode(rec.State) || stateCode(rec.CityState),
+    // Health name (renamed 2026-12-11, was LOCATION).
+    CLIENT_STATE: stateCode(rec.State) || stateCode(rec.CityState),
     PO_NUMBER: str(rec.PONumber),
     PAY_RATE: payRate,
     PER_DIEM_HOURLY: perDiem,
