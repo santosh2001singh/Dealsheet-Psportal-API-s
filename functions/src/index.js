@@ -720,38 +720,56 @@ exports.bulkBackfillByPlacementId = onRequest(
 );
 
 /**
- * Scheduled: PeopleStrong employee sync daytime window.
- * Runs 4 times on WEEKDAYS ONLY at 08:00 / 10:00 / 12:00 / 14:00 Eastern (every 2 hours).
- * Was hourly 08:00-15:00 every day; halved to a 2-hour cadence and cut to Mon-Fri to reduce cost.
+ * Scheduled: PeopleStrong employee sync daytime window — 8 runs on WEEKDAYS ONLY (Mon-Fri), Eastern:
+ *   08:00, 10:30, 12:30, 13:30, 14:30, 15:30, 16:30, 17:30.
+ * One cron can't hold 08:00 and the :30 slots, so it is split in two schedules sharing one body:
+ *   peoplestrongEmployeeDetailsSyncTrigger        -> 10:30, 12:30-17:30 (the :30 runs)
+ *   peoplestrongEmployeeDetailsSyncMorningTrigger -> 08:00 (first run of the day)
+ * History: hourly 08:00-15:00 daily -> 08/10/12/14 Mon-Fri -> this schedule.
  */
+function peoplestrongScheduledSync(triggerName) {
+  return async (event) => {
+    logLine(
+      `[${triggerName}] Gen2 onSchedule region=${REGION} timeoutSeconds=${SCHEDULE_TIMEOUT_SEC} scheduleTime=${event.scheduleTime || "n/a"} jobName=${event.jobName || "n/a"}`
+    );
+
+    return withTimingAsync(triggerName, async () => {
+      logLine(
+        `[${triggerName}] Scheduled (Mon-Fri 08:00, 10:30, 12:30-17:30 ET): PeopleStrong EmployeeData -> BigQuery target from env defaults`
+      );
+      logLine(`[${triggerName}] Invoking syncPeopleStrongEmployeeDetailsToBigQuery`);
+
+      const result = await syncPeopleStrongEmployeeDetailsToBigQuery();
+
+      logLine(
+        `[${triggerName}] Pipeline result fetched=${result.fetched || 0} inserted=${result.inserted || 0} attempted=${result.attempted || 0} targetTable=${result.targetTable || "n/a"} elapsedMs=${result.elapsedMs || "n/a"}`
+      );
+
+      return { success: true, result };
+    });
+  };
+}
+
 exports.peoplestrongEmployeeDetailsSyncTrigger = onSchedule(
   {
-    schedule: "0 8,10,12,14 * * 1-5",
+    schedule: "30 10,12,13,14,15,16,17 * * 1-5",
     timeZone: "America/New_York",
     region: REGION,
     timeoutSeconds: SCHEDULE_TIMEOUT_SEC,
     memory: SCHEDULE_MEMORY,
   },
-  async (event) => {
-    logLine(
-      `[peoplestrongEmployeeDetailsSyncTrigger] Gen2 onSchedule region=${REGION} timeoutSeconds=${SCHEDULE_TIMEOUT_SEC} scheduleTime=${event.scheduleTime || "n/a"} jobName=${event.jobName || "n/a"}`
-    );
+  peoplestrongScheduledSync("peoplestrongEmployeeDetailsSyncTrigger")
+);
 
-    return withTimingAsync("peoplestrongEmployeeDetailsSyncTrigger", async () => {
-      logLine(
-        "[peoplestrongEmployeeDetailsSyncTrigger] Scheduled (hourly 8AM-3PM ET): PeopleStrong EmployeeData -> BigQuery target from env defaults"
-      );
-      logLine("[peoplestrongEmployeeDetailsSyncTrigger] Invoking syncPeopleStrongEmployeeDetailsToBigQuery");
-
-      const result = await syncPeopleStrongEmployeeDetailsToBigQuery();
-
-      logLine(
-        `[peoplestrongEmployeeDetailsSyncTrigger] Pipeline result fetched=${result.fetched || 0} inserted=${result.inserted || 0} attempted=${result.attempted || 0} targetTable=${result.targetTable || "n/a"} elapsedMs=${result.elapsedMs || "n/a"}`
-      );
-
-      return { success: true, result };
-    });
-  }
+exports.peoplestrongEmployeeDetailsSyncMorningTrigger = onSchedule(
+  {
+    schedule: "0 8 * * 1-5",
+    timeZone: "America/New_York",
+    region: REGION,
+    timeoutSeconds: SCHEDULE_TIMEOUT_SEC,
+    memory: SCHEDULE_MEMORY,
+  },
+  peoplestrongScheduledSync("peoplestrongEmployeeDetailsSyncMorningTrigger")
 );
 
 /**
