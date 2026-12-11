@@ -720,12 +720,10 @@ exports.bulkBackfillByPlacementId = onRequest(
 );
 
 /**
- * Scheduled: PeopleStrong employee sync daytime window — 8 runs on WEEKDAYS ONLY (Mon-Fri), Eastern:
- *   08:00, 10:30, 12:30, 13:30, 14:30, 15:30, 16:30, 17:30.
- * One cron can't hold 08:00 and the :30 slots, so it is split in two schedules sharing one body:
- *   peoplestrongEmployeeDetailsSyncTrigger        -> 10:30, 12:30-17:30 (the :30 runs)
- *   peoplestrongEmployeeDetailsSyncMorningTrigger -> 08:00 (first run of the day)
- * History: hourly 08:00-15:00 daily -> 08/10/12/14 Mon-Fri -> this schedule.
+ * Scheduled: PeopleStrong employee sync daytime window — 9 runs on WEEKDAYS ONLY (Mon-Fri), Eastern:
+ *   09:30, 10:30, 12:30, 13:30, 14:30, 15:30, 16:30, 17:30, 18:30.
+ * History: hourly 08:00-15:00 daily -> 08/10/12/14 Mon-Fri -> 08:00 + 10:30, 12:30-17:30 (two
+ * triggers, 08:00 had its own) -> this schedule, all on :30 so one trigger holds it.
  */
 function peoplestrongScheduledSync(triggerName) {
   return async (event) => {
@@ -735,7 +733,7 @@ function peoplestrongScheduledSync(triggerName) {
 
     return withTimingAsync(triggerName, async () => {
       logLine(
-        `[${triggerName}] Scheduled (Mon-Fri 08:00, 10:30, 12:30-17:30 ET): PeopleStrong EmployeeData -> BigQuery target from env defaults`
+        `[${triggerName}] Scheduled (Mon-Fri 09:30, 10:30, 12:30-18:30 ET): PeopleStrong EmployeeData -> BigQuery target from env defaults`
       );
       logLine(`[${triggerName}] Invoking syncPeopleStrongEmployeeDetailsToBigQuery`);
 
@@ -752,24 +750,13 @@ function peoplestrongScheduledSync(triggerName) {
 
 exports.peoplestrongEmployeeDetailsSyncTrigger = onSchedule(
   {
-    schedule: "30 10,12,13,14,15,16,17 * * 1-5",
+    schedule: "30 9,10,12,13,14,15,16,17,18 * * 1-5",
     timeZone: "America/New_York",
     region: REGION,
     timeoutSeconds: SCHEDULE_TIMEOUT_SEC,
     memory: SCHEDULE_MEMORY,
   },
   peoplestrongScheduledSync("peoplestrongEmployeeDetailsSyncTrigger")
-);
-
-exports.peoplestrongEmployeeDetailsSyncMorningTrigger = onSchedule(
-  {
-    schedule: "0 8 * * 1-5",
-    timeZone: "America/New_York",
-    region: REGION,
-    timeoutSeconds: SCHEDULE_TIMEOUT_SEC,
-    memory: SCHEDULE_MEMORY,
-  },
-  peoplestrongScheduledSync("peoplestrongEmployeeDetailsSyncMorningTrigger")
 );
 
 /**
