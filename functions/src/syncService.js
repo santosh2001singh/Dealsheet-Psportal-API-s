@@ -7,7 +7,7 @@ const config = require("./config");
 const { toStoredStartRowsForTable, storedStartFieldsForLog } = require("./startDateSwap");
 const { applyDomainTuning } = config;
 const admin = require("firebase-admin");
-const { logLine, logDetail, setPipelineDetailQuiet, formatDuration } = require("./logger");
+const { logLine, logDetail, logError, setPipelineDetailQuiet, formatDuration } = require("./logger");
 const { fetchContractIdOverride } = require("./contractIdOverride");
 const {
   buildUrl,
@@ -23,6 +23,7 @@ const {
   insertEnrichedDealSheetBatch,
   insertEnrichedDealSheetBatchRouted,
   insertRateChangeLogBatch,
+  refreshRateChangeLogPlacementStatus,
   insertAdditionalCostLogBatch,
   insertTerminationReasonLogBatch,
   fetchExistingDealSheetIdsSet,
@@ -652,23 +653,29 @@ const RATE_LOG_SAME_NAME_COLUMNS = Object.freeze([
  * Keys must match ch_rate_change_logs exactly: the insert runs with ignoreUnknownValues, so a key the
  * table does not have is dropped silently. Until Oct 2026 the table's duration / orientation columns
  * were named INITIAL_PROJECT_DURATION_IN_WEEKS / ORIENTATION_HOURS and GROSS_MARGIN was written as
- * MARGIN, so all three (and GM_DIFFERENCE) sat empty. Every log column that mirrors a deal-sheet
- * column now carries the deal sheet's own name (sql/rename_ch_rate_change_logs_to_deal_sheet_names.sql).
+ * MARGIN, so all three (and GM_DIFFERENCE) sat empty.
+ *
+ * Only the duration / NBO renames of sql/rename_ch_rate_change_logs_to_deal_sheet_names.sql reached
+ * the table. RECRUITER, RECRUITER_EMAIL_ID, MSP, ONSITE_MANAGER, *_WEEKLY_PER_DIEM and
+ * *_GUARANTEED_HOURS kept their names (RR-Dashboad reads them), so from 2026-10-15 to 2026-12-14
+ * the sync wrote the deal-sheet names and those columns landed empty. They are written under the
+ * table's names again.
  * @param {object|null} row
  * @param {"OLD_"|"NEW_"} prefix
  */
 function extractRateSnapshotFields(row, prefix) {
   const r = row || {};
   const out = {
-    // Guaranteed weekly hours: the deal sheet's SCHEDULE_HOURS_1 (what the Canada rate formula uses).
-    [`${prefix}SCHEDULE_HOURS_1`]: toFloatOrNull(r.SCHEDULE_HOURS_1),
+    // Guaranteed weekly hours: the deal sheet's SCHEDULE_HOURS_1 (what the Canada rate formula uses),
+    // stored in the log's GUARANTEED_HOURS column.
+    [`${prefix}GUARANTEED_HOURS`]: toFloatOrNull(r.SCHEDULE_HOURS_1),
     [`${prefix}PROJECT_DURATION`]: toFloatOrNull(r.PROJECT_DURATION),
     [`${prefix}NBO_HOURS`]: toFloatOrNull(r.NBO_HOURS),
     [`${prefix}BILLABLE_ORIENTATION_HRS`]: toFloatOrNull(r.BILLABLE_ORIENTATION_HRS),
     [`${prefix}BILLABLE_ORIENTATION`]: formatBillableOrientationForRateSnapshot(r.BILLABLE_ORIENTATION),
     [`${prefix}ADDITIONAL_BONUS`]: toFloatOrNull(r.ADDITIONAL_BONUS),
     [`${prefix}PAY_RATE`]: toFloatOrNull(r.PAY_RATE),
-    [`${prefix}WEEKLY_PER_DIEM_NON_TAXED`]: toFloatOrNull(r.WEEKLY_PER_DIEM_NON_TAXED),
+    [`${prefix}WEEKLY_PER_DIEM`]: toFloatOrNull(r.WEEKLY_PER_DIEM_NON_TAXED),
     [`${prefix}W2_PAY_RATE`]: toFloatOrNull(r.T4_PAY_RATE ?? r.W2_PAY_RATE),
     [`${prefix}FINAL_PAY_RATE`]: toFloatOrNull(r.FINAL_PAY_RATE),
     [`${prefix}FINAL_COST`]: toFloatOrNull(r.FINAL_COST),
@@ -710,20 +717,24 @@ function buildRateChangeLogRow(latestRow, previousRow = null, options = {}) {
     SKU_NUMBER: latestRow?.SKU_NUMBER ?? null,
     CONTRACT_ID: normalizeContractIdOrNull(latestRow?.CONTRACT_ID),
     CANDIDATE_NAME: latestRow?.CANDIDATE_NAME ?? null,
+    // Added to the log table 2026-12-14. UPLOAD_BY / UPLOAD_TIME (added with it) belong to the
+    // RR-Dashboad Systems upload and stay empty on synced rows.
+    CANDIDATE_EMAIL: latestRow?.CANDIDATE_EMAIL ?? null,
     RATE_CHANGE_EFFECTIVE_DATE: effectiveOverride || toRateChangeEffectiveDate(latestRow),
     PLACEMENT_STATUS: latestRow?.PLACEMENT_STATUS ?? null,
     // Log tables store START_DATE = original start, EXTENSION_START_DATE = the placement's own start.
     ...storedStartFieldsForLog(latestRow),
     END_DATE: latestRow?.END_DATE ?? null,
-    ASSIGNMENT_RECRUITER: latestRow?.ASSIGNMENT_RECRUITER ?? null,
-    ASSIGNMENT_RECRUITER_EMAIL: latestRow?.ASSIGNMENT_RECRUITER_EMAIL ?? null,
+    // The log keeps its own names for these four (RR-Dashboad reads them); see extractRateSnapshotFields.
+    RECRUITER: latestRow?.ASSIGNMENT_RECRUITER ?? null,
+    RECRUITER_EMAIL_ID: latestRow?.ASSIGNMENT_RECRUITER_EMAIL ?? null,
     ACCOUNT_MANAGER: latestRow?.ACCOUNT_MANAGER ?? null,
     SECONDARY_AM: latestRow?.SECONDARY_AM ?? null,
     ASSOCIATE_AM: latestRow?.ASSOCIATE_AM ?? null,
     RM: latestRow?.RM ?? null,
     TEAM_LEAD: latestRow?.TEAM_LEAD ?? null,
     ATL: latestRow?.ATL ?? null,
-    MSP_NAME: latestRow?.MSP_NAME ?? null,
+    MSP: latestRow?.MSP_NAME ?? null,
     FACILITY_NAME: latestRow?.FACILITY_NAME ?? null,
     ...oldSnap,
     ...newSnap,
@@ -731,7 +742,7 @@ function buildRateChangeLogRow(latestRow, previousRow = null, options = {}) {
     BR_DIFFERENCE: numDiff(newSnap.NEW_BILL_RATE, oldSnap.OLD_BILL_RATE),
     PROFIT_DIFFERENCE: numDiff(newSnap.NEW_NET_MARGIN, oldSnap.OLD_NET_MARGIN),
     DELIVERY_POC: latestRow?.DELIVERY_POC ?? null,
-    ONSITE_AM: latestRow?.ONSITE_AM ?? null,
+    ONSITE_MANAGER: latestRow?.ONSITE_AM ?? null,
     CLIENT_STATE: latestRow?.CLIENT_STATE ?? null,
   };
 }
@@ -2958,13 +2969,27 @@ async function syncRateChangeLogsFromBigQuery(params = {}) {
     tableId: logTableId,
   });
 
+  // Log rows are insert-only; keep their PLACEMENT_STATUS on the placement's current status.
+  // Non-fatal: the next run retries.
+  let statusUpdated = 0;
+  try {
+    statusUpdated = await refreshRateChangeLogPlacementStatus({
+      datasetId: logDatasetId,
+      tableId: logTableId,
+      dealSheetDatasetId,
+    });
+  } catch (e) {
+    logError(`[rate-change logs BQ scan] PLACEMENT_STATUS refresh failed: ${e?.message || e}`);
+  }
+
   const elapsedStr = formatDuration(Date.now() - startMs);
   logLine(
-    `[rate-change logs BQ scan] DONE inserted=${result.inserted} yesPairs=${pairs.size} versionPairs=${versionPairs.size} segmentPairs=${segmentPairs.size} built=${rows.length} errorBatches=${result.errorBatches} elapsed=${elapsedStr}`
+    `[rate-change logs BQ scan] DONE inserted=${result.inserted} statusUpdated=${statusUpdated} yesPairs=${pairs.size} versionPairs=${versionPairs.size} segmentPairs=${segmentPairs.size} built=${rows.length} errorBatches=${result.errorBatches} elapsed=${elapsedStr}`
   );
 
   return {
     inserted: result.inserted,
+    statusUpdated,
     total: pairs.size + versionPairs.size + segmentPairs.size,
     rateChangeYes: rows.length,
     versionPairs: versionPairs.size,

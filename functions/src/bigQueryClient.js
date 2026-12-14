@@ -468,6 +468,172 @@ function buildRateChangeLogDedupeKey(row) {
 }
 
 /**
+ * Rate columns (stored as OLD_<col> / NEW_<col>) that identify one rate-change transition.
+ *
+ * The CONTRACT_ID|effective-date key alone let the same change be logged again whenever its
+ * effective date moved: the date is the latest version's LAST_UPDATED, or the previous placement's
+ * END/TENTATIVE_END + 1, and both shift after the change (2026-12-14: ~210 duplicates, e.g.
+ * placement 1470148 logged at 2027-02-02 and again at 2026-11-15). A row whose placement already has
+ * a log with the same OLD and NEW rates is the same change, whatever its date.
+ *
+ * GM_BASED_ON_NEW_LOADING_COST is left out: it is recomputed by the sync, and its formula changed.
+ */
+const RATE_CHANGE_LOG_TRANSITION_COLUMNS = Object.freeze([
+  "PROJECT_DURATION",
+  "NBO_HOURS",
+  "BILLABLE_ORIENTATION_HRS",
+  "ADDITIONAL_BONUS",
+  "PAY_RATE",
+  "W2_PAY_RATE",
+  "FINAL_PAY_RATE",
+  "FINAL_COST",
+  "BILL_RATE",
+  "FINAL_BILL_RATE",
+  "NET_MARGIN",
+  "GROSS_MARGIN",
+  "CLIENT_MSP_FEE",
+  "WEEKLY_PER_DIEM",
+  "GUARANTEED_HOURS",
+  "OT_RATE",
+  "HOLIDAY_RATE",
+  "CALL_BACK_RATE",
+  "ON_CALL_RATE",
+  "CLIENT_OT_RATE",
+  "CLIENT_HOLIDAY_RATE",
+  "CLIENT_CALL_BACK_RATE",
+  "CLIENT_ON_CALL_RATE",
+  "W2_PAY_RATE_NEW",
+  "FINAL_PAY_RATE_NEW",
+  "FINAL_BILL_RATE_NEW",
+  "FINAL_COST_NEW",
+  "MARGIN",
+  "CALCULATED_MARGIN",
+  "GM_OT",
+  "GP_PERCENTAGE",
+  "TOTAL_BONUS_TAXABLE",
+  "TOTAL_BONUS_NON_TAXABLE",
+  "WEEKLY_WALLET_MONEY",
+]);
+
+function rateChangeLogTransitionNumber(value, col) {
+  const raw = value != null && typeof value === "object" && "value" in value ? value.value : value;
+  if (raw == null || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const places = col === "CLIENT_MSP_FEE" ? 4 : 2;
+  const f = 10 ** places;
+  return Math.round(n * f) / f;
+}
+
+function rateChangeLogPlacementKey(row) {
+  const raw = row?.PLACEMENT_ID;
+  const v = raw != null && typeof raw === "object" && "value" in raw ? raw.value : raw;
+  return v == null || String(v).trim() === "" ? "" : String(v).trim();
+}
+
+/**
+ * True when two log rows record the same transition on the same placement: every OLD_/NEW_ rate
+ * column both rows carry is equal (2 decimals; MSP fee 4). A column empty on either side is not
+ * compared, so a row written before the Oct 2026 columns existed still matches its newer twin.
+ * At least one column must be compared, so two rows with no rates never match.
+ */
+function rateChangeLogTransitionsMatch(a, b) {
+  const pa = rateChangeLogPlacementKey(a);
+  if (!pa || pa !== rateChangeLogPlacementKey(b)) return false;
+  let compared = 0;
+  for (const col of RATE_CHANGE_LOG_TRANSITION_COLUMNS) {
+    for (const prefix of ["OLD_", "NEW_"]) {
+      const x = rateChangeLogTransitionNumber(a[`${prefix}${col}`], col);
+      const y = rateChangeLogTransitionNumber(b[`${prefix}${col}`], col);
+      if (x == null || y == null) continue;
+      if (x !== y) return false;
+      compared++;
+    }
+  }
+  return compared > 0;
+}
+
+/**
+ * Reads the log rows of these contracts once: the CONTRACT_ID|date keys, and the rows per
+ * PLACEMENT_ID for rateChangeLogTransitionsMatch.
+ * @returns {Promise<{ keys: Set<string>, byPlacement: Map<string, object[]> }>}
+ */
+async function fetchExistingRateChangeLogIndex(contractIds, options = {}) {
+  const keys = new Set();
+  const byPlacement = new Map();
+  if (!contractIds || contractIds.length === 0) return { keys, byPlacement };
+
+  const { datasetId, tableId } = resolveBqDatasetTable(options);
+  const uniq = [...new Set(contractIds.filter((id) => id != null && String(id).trim() !== "").map((id) => String(id).trim()))];
+  const chunkSize = 500;
+  for (let i = 0; i < uniq.length; i += chunkSize) {
+    const chunk = uniq.slice(i, i + chunkSize);
+    const inList = chunk.map((v) => `'${escapeSqlString(v)}'`).join(", ");
+    const sql = `SELECT *
+                 FROM ${readableTableSql(config.projectId, datasetId, tableId)}
+                 WHERE CAST(CONTRACT_ID AS STRING) IN (${inList})`;
+    const rows = await queryObjects(sql, chunk.length * 20);
+    for (const row of rows) {
+      const key = buildRateChangeLogDedupeKey(row);
+      if (key) keys.add(key);
+      const pid = rateChangeLogPlacementKey(row);
+      if (!pid) continue;
+      if (!byPlacement.has(pid)) byPlacement.set(pid, []);
+      byPlacement.get(pid).push(row);
+    }
+  }
+  return { keys, byPlacement };
+}
+
+/**
+ * Sets every ch_rate_change_logs row's PLACEMENT_STATUS to its placement's current status: the
+ * latest row (LAST_UPDATED) for that PLACEMENT_ID across the active and ended deal sheets the log
+ * is built from.
+ *
+ * Log rows are insert-only, so until 2026-12-14 a row kept the status of the day it was written
+ * (placement 1470148 stayed BOOKED after it STARTED; ~1,250 rows were stale). A blank current status
+ * never overwrites the log.
+ * @returns {Promise<number>} rows updated
+ */
+async function refreshRateChangeLogPlacementStatus(options = {}) {
+  const { datasetId: logDatasetId, tableId: logTableId } = resolveBqDatasetTable({
+    datasetId: options.datasetId || config.rateChangeLogDatasetId,
+    tableId: options.tableId || config.rateChangeLogTableId,
+  });
+  const dealSheetDatasetId =
+    typeof options.dealSheetDatasetId === "string" && options.dealSheetDatasetId.trim() !== ""
+      ? options.dealSheetDatasetId.trim()
+      : config.datasetId;
+  const sourceTables = [...ACTIVE_DEAL_SHEET_TABLE_IDS, ...ENDED_DEAL_SHEET_TABLE_IDS].filter(
+    (t) => !RATE_CHANGE_LOG_EXCLUDED_TABLE_IDS.has(t)
+  );
+  if (sourceTables.length === 0) return 0;
+  const union = sourceTables
+    .map(
+      (t) =>
+        `SELECT CAST(PLACEMENT_ID AS STRING) AS pid, PLACEMENT_STATUS, LAST_UPDATED ` +
+        `FROM ${readableTableSql(config.projectId, dealSheetDatasetId, t)} WHERE PLACEMENT_ID IS NOT NULL`
+    )
+    .join("\n      UNION ALL\n      ");
+  const sql = `UPDATE \`${config.projectId}.${logDatasetId}.${logTableId}\` l
+    SET PLACEMENT_STATUS = cur.PLACEMENT_STATUS
+    FROM (
+      SELECT pid, PLACEMENT_STATUS FROM (
+      ${union}
+      )
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY pid ORDER BY LAST_UPDATED DESC NULLS LAST) = 1
+    ) cur
+    WHERE CAST(l.PLACEMENT_ID AS STRING) = cur.pid
+      AND NULLIF(TRIM(cur.PLACEMENT_STATUS), '') IS NOT NULL
+      AND IFNULL(l.PLACEMENT_STATUS, '') != cur.PLACEMENT_STATUS`;
+  const updated = await (options.runDml ?? runDml)(sql);
+  logDetail(
+    `[rate-change logs] PLACEMENT_STATUS refresh: updated=${updated} sources=${sourceTables.join(",")} log=${logDatasetId}.${logTableId}`
+  );
+  return updated;
+}
+
+/**
  * Returns Set of "<CONTRACT_ID>|<YYYY-MM-DD>" keys already present in the log table.
  */
 async function fetchExistingRateChangeLogContractKeysSet(contractIds, options = {}) {
@@ -2944,6 +3110,7 @@ async function insertRateChangeLogBatch(logRows, insertIdBase, options = {}) {
   }
 
   const seenKeys = new Set();
+  const batchByPlacement = new Map();
   let deduped = [];
   let droppedDupBatch = 0;
   for (const row of logRows) {
@@ -2953,7 +3120,16 @@ async function insertRateChangeLogBatch(logRows, insertIdBase, options = {}) {
         droppedDupBatch++;
         continue;
       }
-      seenKeys.add(dedupeKey);
+    }
+    const pid = rateChangeLogPlacementKey(row);
+    if (pid && (batchByPlacement.get(pid) || []).some((other) => rateChangeLogTransitionsMatch(row, other))) {
+      droppedDupBatch++;
+      continue;
+    }
+    if (dedupeKey !== "") seenKeys.add(dedupeKey);
+    if (pid) {
+      if (!batchByPlacement.has(pid)) batchByPlacement.set(pid, []);
+      batchByPlacement.get(pid).push(row);
     }
     deduped.push(row);
   }
@@ -2975,24 +3151,32 @@ async function insertRateChangeLogBatch(logRows, insertIdBase, options = {}) {
       seenCids.add(key);
       contractIds.push(key);
     }
-    const existingKeys = await fetchExistingRateChangeLogContractKeysSet(contractIds, {
+    const { keys: existingKeys, byPlacement: existingByPlacement } = await (
+      options.fetchExistingIndex ?? fetchExistingRateChangeLogIndex
+    )(contractIds, {
       datasetId: options.datasetId,
       tableId: options.tableId,
     });
-    if (existingKeys.size > 0) {
+    if (existingKeys.size > 0 || existingByPlacement.size > 0) {
       const filtered = [];
       let skipped = 0;
+      let skippedSameTransition = 0;
       for (const row of deduped) {
         const key = buildRateChangeLogDedupeKey(row);
         if (key !== "" && existingKeys.has(key)) {
           skipped++;
           continue;
         }
+        const pid = rateChangeLogPlacementKey(row);
+        if (pid && (existingByPlacement.get(pid) || []).some((old) => rateChangeLogTransitionsMatch(row, old))) {
+          skippedSameTransition++;
+          continue;
+        }
         filtered.push(row);
       }
       deduped = filtered;
       logDetail(
-        `[rate-change logs] [BigQuery insertAll] dedupe(existing CONTRACT_ID+OWNERSHIP_EFFECTIVE_DATE in log table): skipped=${skipped} remaining=${deduped.length}`
+        `[rate-change logs] [BigQuery insertAll] dedupe(existing in log table): skippedSameDate=${skipped} skippedSameTransition=${skippedSameTransition} remaining=${deduped.length}`
       );
     }
   }
@@ -3016,7 +3200,7 @@ async function insertRateChangeLogBatch(logRows, insertIdBase, options = {}) {
     return dedupeKey ? { ...row, _INSERT_ID: dedupeKey } : row;
   });
 
-  const result = await insertAll(rowsForInsert, {
+  const result = await (options.insertAllFn ?? insertAll)(rowsForInsert, {
     insertIdBase,
     datasetId: options.datasetId,
     tableId: options.tableId,
@@ -10263,6 +10447,10 @@ module.exports = {
   fetchExistingDealSheetIdsSet,
   fetchExistingPlacementIdsSet,
   fetchExistingRateChangeLogContractKeysSet,
+  fetchExistingRateChangeLogIndex,
+  rateChangeLogTransitionsMatch,
+  refreshRateChangeLogPlacementStatus,
+  RATE_CHANGE_LOG_TRANSITION_COLUMNS,
   fetchContractRateChangePairsFromActive,
   buildRateChangeLogDedupeKey,
   fetchExistingDealSheetIdsSetAnyActiveTable,

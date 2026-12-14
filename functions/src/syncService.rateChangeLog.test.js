@@ -207,30 +207,37 @@ test("fetchPlacementVersionRateChangePairsFromActive pairs rn 1/2 per placement 
   assert.ok(!("_src" in out.get("CHC1|10").latest));
 });
 
-test("log row uses the deal sheet's own column names everywhere", () => {
+test("log row writes the columns ch_rate_change_logs actually has (recruiter, MSP, onsite, per diem, hours)", () => {
   const latest = {
     CONTRACT_ID: "CHC1",
+    CANDIDATE_EMAIL: "virgie@example.com",
     ASSIGNMENT_RECRUITER: "Sid Kumar (R4A)",
     ASSIGNMENT_RECRUITER_EMAIL: "sid.k@cynethealth.com",
     MSP_NAME: "Direct",
     ONSITE_AM: "Julianna Shilliday",
     SCHEDULE_HOURS_1: 36,
     WEEKLY_PER_DIEM_NON_TAXED: 1074,
+    PROJECT_DURATION: 13,
+    NBO_HOURS: 8,
   };
   const row = buildRateChangeLogRow(latest, { SCHEDULE_HOURS_1: 40, WEEKLY_PER_DIEM_NON_TAXED: 1000 });
-  assert.equal(row.ASSIGNMENT_RECRUITER, "Sid Kumar (R4A)");
-  assert.equal(row.ASSIGNMENT_RECRUITER_EMAIL, "sid.k@cynethealth.com");
-  assert.equal(row.MSP_NAME, "Direct");
-  assert.equal(row.ONSITE_AM, "Julianna Shilliday");
-  assert.equal(row.NEW_SCHEDULE_HOURS_1, 36);
-  assert.equal(row.OLD_SCHEDULE_HOURS_1, 40);
-  assert.equal(row.NEW_WEEKLY_PER_DIEM_NON_TAXED, 1074);
-  assert.equal(row.OLD_WEEKLY_PER_DIEM_NON_TAXED, 1000);
-  for (const old of [
-    "RECRUITER", "RECRUITER_EMAIL_ID", "MSP", "ONSITE_MANAGER",
-    "NEW_GUARANTEED_HOURS", "NEW_WEEKLY_PER_DIEM", "NEW_INITIAL_PROJECT_DURATION_IN_WEEKS", "NEW_ORIENTATION_HOURS",
+  assert.equal(row.CANDIDATE_EMAIL, "virgie@example.com");
+  assert.equal(row.RECRUITER, "Sid Kumar (R4A)");
+  assert.equal(row.RECRUITER_EMAIL_ID, "sid.k@cynethealth.com");
+  assert.equal(row.MSP, "Direct");
+  assert.equal(row.ONSITE_MANAGER, "Julianna Shilliday");
+  assert.equal(row.NEW_GUARANTEED_HOURS, 36);
+  assert.equal(row.OLD_GUARANTEED_HOURS, 40);
+  assert.equal(row.NEW_WEEKLY_PER_DIEM, 1074);
+  assert.equal(row.OLD_WEEKLY_PER_DIEM, 1000);
+  assert.equal(row.NEW_PROJECT_DURATION, 13);
+  assert.equal(row.NEW_NBO_HOURS, 8);
+  // Names the table does not have are dropped by the insert (ignoreUnknownValues): never write them.
+  for (const missing of [
+    "ASSIGNMENT_RECRUITER", "ASSIGNMENT_RECRUITER_EMAIL", "MSP_NAME", "ONSITE_AM",
+    "NEW_SCHEDULE_HOURS_1", "NEW_WEEKLY_PER_DIEM_NON_TAXED", "NEW_INITIAL_PROJECT_DURATION_IN_WEEKS", "NEW_ORIENTATION_HOURS",
   ]) {
-    assert.ok(!(old in row), old);
+    assert.ok(!(missing in row), missing);
   }
 });
 
