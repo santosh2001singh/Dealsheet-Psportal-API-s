@@ -8,19 +8,26 @@
  *
  * Formula columns, from the Systems runrate Google Sheet:
  *   FINAL BILL RATE  = BILL RATE - BILL RATE x CLIENT MSP FEE
- *   MARGIN (sheet)   = FINAL BILL RATE - FINAL COST     -> stored as CALCULATED_MARGIN (and NET_MARGIN)
- *   DELIVERY VALUE   = FINAL BILL RATE - FINAL PAY RATE -> stored as GROSS_MARGIN (the BQ name)
+ *   NET_MARGIN       = FINAL BILL RATE - FINAL COST
+ *   CALCULATED_MARGIN = FINAL BILL RATE - FINAL PAY RATE (sheet DELIVERY VALUE; GROSS_MARGIN dropped 2026-12-14)
  *   DAYS WORKED      = END DATE - START DATE (blank while there is no end date)
  * FINAL PAY RATE / FINAL COST were read off the existing BQ data (1342/1343 and 1333/1343 rows):
  *   FINAL PAY RATE   = PAY RATE x (1 + loading) + PER DIEM  (loading 14% W2, 0% C2C/INC)
  *   FINAL COST       = FINAL PAY RATE + PAY RATE x overhead (overhead 9% W2, 7% C2C/INC)
  * Rows of all three CEIPAL businesses are written, told apart by ENTITY: SYSTEMS, HEALTH
  * (LabCorp/Quest, H-SKUs) and CANADA (CAD rates; own FINAL_PAY_RATE / FINAL_COST rule, see
- * computeRunrateFormulas). HEALTH uses the Systems formula: the Health sheet's hours-based formula
- * needs schedule/PO hours CEIPAL does not have.
- * MARGIN itself holds CEIPAL's own margin (Bill - Pay), the way Health's MARGIN holds Nexus's
+ * computeRunrateFormulas). HEALTH rows take Cynet Health's CALCULATED_MARGIN instead: the Health deal
+ * sheet's old-family gross margin, with SCHEDULE_HOURS_1 = CEIPAL Weekly Working Hours Count and
+ * PROJECT_DURATION = 13 weeks (see healthCalculatedMargin).
+ * MARGIN holds CEIPAL's Net Margin as sent (2026-12-14), the way Health's MARGIN holds Nexus's
  * hourly revenue; GP_PERCENTAGE holds CEIPAL's Profit Margin %.
  */
+
+const { computeDerivedPlacementFields } = require("./columnMappings");
+const { DEFAULT_RULES, DEFAULT_ENTITY, resolveEntity } = require("./systemsEntityRules");
+
+/** Cynet Health's default initial project duration (weeks), used by its W2 pay rate formula. */
+const DEFAULT_PROJECT_DURATION_WEEKS = 13;
 
 const DEFAULT_RATES = Object.freeze({
   w2Loading: 0.14,
@@ -30,27 +37,11 @@ const DEFAULT_RATES = Object.freeze({
   canadaCostFactor: 1.08,
 });
 
-/** classifyCeipalRecord result -> ENTITY written on the row. */
-const ENTITY_BY_CLASS = Object.freeze({ systems: "SYSTEMS", health: "HEALTH", canada: "CANADA" });
 
 /** CEIPAL placeholders that mean "nobody / nothing". */
 const EMPTY_TOKENS = new Set(["", "na", "n/a", "null", "none", "test account", "0000-00-00", "."]);
 
-const STATE_CODES = Object.freeze({
-  Alabama: "AL", Alaska: "AK", Arizona: "AZ", Arkansas: "AR", California: "CA", Colorado: "CO",
-  Connecticut: "CT", Delaware: "DE", "District of Columbia": "DC", Florida: "FL", Georgia: "GA",
-  Hawaii: "HI", Idaho: "ID", Illinois: "IL", Indiana: "IN", Iowa: "IA", Kansas: "KS", Kentucky: "KY",
-  Louisiana: "LA", Maine: "ME", Maryland: "MD", Massachusetts: "MA", Michigan: "MI", Minnesota: "MN",
-  Mississippi: "MS", Missouri: "MO", Montana: "MT", Nebraska: "NE", Nevada: "NV",
-  "New Hampshire": "NH", "New Jersey": "NJ", "New Mexico": "NM", "New York": "NY",
-  "North Carolina": "NC", "North Dakota": "ND", Ohio: "OH", Oklahoma: "OK", Oregon: "OR",
-  Pennsylvania: "PA", "Puerto Rico": "PR", "Rhode Island": "RI", "South Carolina": "SC",
-  "South Dakota": "SD", Tennessee: "TN", Texas: "TX", Utah: "UT", Vermont: "VT", Virginia: "VA",
-  Washington: "WA", "West Virginia": "WV", Wisconsin: "WI", Wyoming: "WY",
-  Ontario: "ON", Alberta: "AB", Quebec: "QC", "British Columbia": "BC", Manitoba: "MB",
-  Saskatchewan: "SK", "Nova Scotia": "NS", "New Brunswick": "NB",
-  "Newfoundland and Labrador": "NL", "Prince Edward Island": "PE",
-});
+const { STATE_CODES } = require("./stateCodes");
 
 const TAX_TERMS_TO_TYPE = Object.freeze({
   "w2 - profit sharing": "W2",
@@ -102,8 +93,6 @@ const JOB_CATEGORY_TO_CATEG = Object.freeze({
   "office/administration": "Admin/Clerical",
 });
 
-/** Clients whose placements belong to Cynet Health, not Systems. */
-const HEALTH_CLIENTS = new Set(["labcorp", "quest diagnostics", "fortrea health"]);
 
 /** Records that are never real placements. */
 const EXCLUDED_PLACEMENT_IDS = new Set(["PLC-16180"]);
@@ -236,18 +225,21 @@ function mapLookup(map, v) {
 // ---------------------------------------------------------------- classification
 
 /**
- * Which business a CEIPAL record belongs to. Only "systems" rows go to cynet_systems_deal_sheet;
- * Health (LabCorp/Quest, H-SKUs) and Canada (CAD rates) have their own tables.
+ * Which business (ENTITY) a CEIPAL record belongs to: "invalid" (no placement code), "excluded"
+ * (a test record), or the ENTITY written on the row. CAD rates -> CANADA first; then the super
+ * admin's Client Name / SKU Starts-With / State rules (systemsEntityRules.js; the defaults send SKU "H..."
+ * and LabCorp / Quest Diagnostics / Fortrea Health to HEALTH); otherwise SYSTEMS. Every entity goes
+ * to cynet_systems_deal_sheet; ENTITY tells them apart.
+ * @param {object} rec
+ * @param {object} [rules] normalizeEntityRules() output; the defaults when omitted
  */
-function classifyCeipalRecord(rec) {
+function classifyCeipalRecord(rec, rules = DEFAULT_RULES) {
   const code = str(rec?.PlacementCode);
   if (!code) return "invalid";
   if (EXCLUDED_PLACEMENT_IDS.has(code)) return "excluded";
-  if ([rec.ClientBillRate, rec.PayRateSalary, rec.NetBillRate].some(isCad)) return "canada";
-  const sku = str(rec.SKUNumber);
-  const client = (str(rec.Client) || "").toLowerCase();
-  if ((sku && /^H\d/i.test(sku)) || HEALTH_CLIENTS.has(client)) return "health";
-  return "systems";
+  if ([rec.ClientBillRate, rec.PayRateSalary, rec.NetBillRate].some(isCad)) return "CANADA";
+  const state = stateCode(rec.State) || stateCode(rec.CityState);
+  return resolveEntity({ client: str(rec.Client), sku: str(rec.SKUNumber), state }, rules) ?? DEFAULT_ENTITY;
 }
 
 const DNS_REASON_RE = /did not start|back[- ]?out|\bdns\b|no show|declin/i;
@@ -303,7 +295,6 @@ function computeRunrateFormulas(
     FINAL_COST: null,
     FINAL_BILL_RATE: null,
     NET_MARGIN: null,
-    GROSS_MARGIN: null,
     CALCULATED_MARGIN: null,
     DAYS_WORKED: days,
   };
@@ -326,17 +317,41 @@ function computeRunrateFormulas(
     finalCost = finalPayRate + payRate * overhead;
   }
   const finalBillRate = billRate - billRate * (mspFee ?? 0);
-  const calculatedMargin = finalBillRate - finalCost;
+  const netMargin = finalBillRate - finalCost;
+  const deliveryValue = finalBillRate - finalPayRate;
 
   return {
     FINAL_PAY_RATE: round(finalPayRate, 6),
     FINAL_COST: round(finalCost, 6),
     FINAL_BILL_RATE: round(finalBillRate, 6),
-    NET_MARGIN: round(calculatedMargin, 6),
-    GROSS_MARGIN: round(finalBillRate - finalPayRate, 6), // sheet "DELIVERY VALUE"
-    CALCULATED_MARGIN: round(calculatedMargin, 6), // sheet "MARGIN"
+    NET_MARGIN: round(netMargin, 6), // sheet "MARGIN"
+    CALCULATED_MARGIN: round(deliveryValue, 6), // sheet "DELIVERY VALUE" (2026-12-14, was = NET_MARGIN)
     DAYS_WORKED: days,
   };
+}
+
+/**
+ * CALCULATED_MARGIN for a HEALTH row: Cynet Health's old-family gross margin (FINAL_BILL_RATE -
+ * FINAL_PAY_RATE, FINAL_PAY_RATE = W2_PAY_RATE + 1), run through the Health deal sheet's own code.
+ * CEIPAL gives per diem per hour; Health takes it per week and divides by the weekly hours, so it is
+ * handed over as hourly x weekly hours. W2 (and blank) pay is loaded x1.14 like Health's blank
+ * PAYMENT_TYPE; C2C / 1099 / INC is not.
+ */
+function healthCalculatedMargin({ type, payRate, perDiem, billRate, mspFee, scheduleHours, projectDurationWeeks }) {
+  if (type === "FT" || payRate == null || billRate == null) return null;
+  const hours = scheduleHours ?? 0;
+  const contractor = /^(C2C|1099|INC)$/i.test(String(type ?? "").trim());
+  const health = computeDerivedPlacementFields({
+    PLACEMENT_TYPE: "CT",
+    PAYMENT_TYPE: contractor ? String(type).trim() : null,
+    PAY_RATE: payRate,
+    BILL_RATE: billRate,
+    CLIENT_MSP_FEE: mspFee ?? 0,
+    WEEKLY_PER_DIEM_NON_TAXED: (perDiem ?? 0) * (hours === 0 ? 40 : hours),
+    SCHEDULE_HOURS_1: hours,
+    PROJECT_DURATION: projectDurationWeeks ?? DEFAULT_PROJECT_DURATION_WEEKS,
+  });
+  return health.GROSS_MARGIN ?? null;
 }
 
 // ---------------------------------------------------------------- record -> row
@@ -354,7 +369,8 @@ function mapCeipalRecordToRow(rec, opts = {}) {
 
   const start = parseCeipalDate(rec.ActualStartDate).date;
   const end = parseCeipalDate(rec.ActualEndDate).date;
-  const entity = ENTITY_BY_CLASS[classifyCeipalRecord(rec)] ?? "SYSTEMS";
+  const cls = classifyCeipalRecord(rec, opts.rules);
+  const entity = cls === "invalid" || cls === "excluded" ? DEFAULT_ENTITY : cls;
   const placementType = str(rec.PlacementType);
   const ft = /one time/i.test(placementType || "");
   // Canada keeps its own tax terms (T4 / INC), as cynet_Data.Cynet_Canada does.
@@ -367,7 +383,9 @@ function mapCeipalRecordToRow(rec, opts = {}) {
   const billRate = money(rec.ClientBillRate);
   const perDiem = money(rec.PerDiemHour);
   const mspFee = mspFeeFraction(rec.VMSMSPFee);
-  const category = mapLookup(JOB_CATEGORY_TO_CATEG, rec.JobCategory);
+  // Labor Category fills PROFESSION when Job Category is blank (2026-12-14).
+  const category = mapLookup(JOB_CATEGORY_TO_CATEG, rec.JobCategory) ?? mapLookup(JOB_CATEGORY_TO_CATEG, rec.LaborCategory);
+  const scheduleHours = money(rec.WeeklyWorkingHoursCount);
   const city = str(rec.City);
   const zip = str(rec.ZipCode);
   const zipNorm = zip && /^\d{4}$/.test(zip) ? zip.padStart(5, "0") : zip;
@@ -377,6 +395,11 @@ function mapCeipalRecordToRow(rec, opts = {}) {
     { type, payRate, perDiem, billRate, mspFee, startDate: start, endDate: end, entity, loadedCost: money(rec.LoadedCost) },
     rates
   );
+  if (entity === "HEALTH" && formulas.FINAL_BILL_RATE != null) {
+    formulas.CALCULATED_MARGIN = healthCalculatedMargin({
+      type, payRate, perDiem, billRate, mspFee, scheduleHours, projectDurationWeeks: DEFAULT_PROJECT_DURATION_WEEKS,
+    });
+  }
 
   return {
     PLACEMENT_ID: str(rec.PlacementCode),
@@ -421,6 +444,9 @@ function mapCeipalRecordToRow(rec, opts = {}) {
     // Health name (renamed 2026-12-11, was LOCATION).
     CLIENT_STATE: stateCode(rec.State) || stateCode(rec.CityState),
     PO_NUMBER: str(rec.PONumber),
+    // Health names (2026-12-14): CEIPAL Weekly Working Hours Count; Health's default 13-week duration.
+    SCHEDULE_HOURS_1: scheduleHours,
+    PROJECT_DURATION: DEFAULT_PROJECT_DURATION_WEEKS,
     PAY_RATE: payRate,
     PER_DIEM_HOURLY: perDiem,
     BILL_RATE: billRate,
@@ -442,8 +468,9 @@ function mapCeipalRecordToRow(rec, opts = {}) {
     PROFESSION: category,
     PLACEMENT_INDUSTRY: category === "IT" ? "IT" : category === "LI" ? "LI" : category ? "Non-IT" : null,
     ENTITY: entity,
-    // CEIPAL's own margin (Bill - Pay), the Health MARGIN convention; GP_PERCENTAGE = Profit Margin%.
-    MARGIN: type === "FT" || payRate == null || billRate == null ? null : round(billRate - payRate, 6),
+    // CEIPAL's Net Margin as sent (2026-12-14, was Bill - Pay): the Health MARGIN convention, where
+    // MARGIN is Nexus's hourly revenue. GP_PERCENTAGE = Profit Margin%.
+    MARGIN: money(rec.NetMargin),
     GP_PERCENTAGE: profitMargin == null ? null : round(profitMargin, 2),
     // "__" fields are used by the sync but never written to BigQuery (columns dropped 2026-12-10):
     // ModifiedOn picks the newest copy of a placement within a run; the CEIPAL recruiter emp no is the
@@ -464,7 +491,6 @@ function mapCeipalRecordToRow(rec, opts = {}) {
 
 module.exports = {
   DEFAULT_RATES,
-  ENTITY_BY_CLASS,
   STATE_CODES,
   EXCLUDED_PLACEMENT_IDS,
   str,
@@ -478,5 +504,7 @@ module.exports = {
   classifyCeipalRecord,
   derivePlacementStatus,
   computeRunrateFormulas,
+  healthCalculatedMargin,
+  DEFAULT_PROJECT_DURATION_WEEKS,
   mapCeipalRecordToRow,
 };

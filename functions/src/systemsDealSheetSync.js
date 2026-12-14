@@ -203,6 +203,7 @@ function defaultDeps() {
     insertAll: bq.insertAll,
     fetchEmployeeDirectoryByEmails: bq.fetchEmployeeDirectoryByEmails,
     fetchDealRecruiterHierarchyByPlacementId: bq.fetchDealRecruiterHierarchyByPlacementId,
+    loadEntityRules: () => require("./systemsEntityRules").loadEntityRules(),
   };
 }
 
@@ -242,12 +243,13 @@ async function processRecords(records, ctx, d) {
 
   const mappedByCode = new Map();
   for (const rec of records) {
-    const cls = classifyCeipalRecord(rec);
-    stats[cls] = (stats[cls] ?? 0) + 1;
-    // Systems, Health and Canada all go to this table (ENTITY tells them apart); only test records
-    // and rows without a placement code are skipped.
-    if (cls !== "systems" && cls !== "health" && cls !== "canada") continue;
-    const row = mapCeipalRecordToRow(rec, { todayIso });
+    // The ENTITY (CAD -> CANADA, then the super admin's entity rules, else SYSTEMS). Every entity
+    // goes to this table; only test records and rows without a placement code are skipped.
+    const cls = classifyCeipalRecord(rec, ctx.rules);
+    const statKey = cls === "invalid" || cls === "excluded" ? cls : cls.toLowerCase();
+    stats[statKey] = (stats[statKey] ?? 0) + 1;
+    if (cls === "invalid" || cls === "excluded") continue;
+    const row = mapCeipalRecordToRow(rec, { todayIso, rules: ctx.rules });
     // CEIPAL's order can shift between page requests; a placement already handled in this run is
     // not processed twice.
     if (seenInRun.has(row.PLACEMENT_ID)) {
@@ -358,7 +360,10 @@ async function runSystemsDealSheetSync(opts = {}, deps = {}) {
     alreadyInTable: 0, inserts: 0, appends: 0, contractIdsNeeded: 0, contractIdsMinted: 0,
     written: 0, changedColumnCounts: {}, hierarchy: {}, columnsNotInTable: {},
   };
-  const ctx = { mode, dryRun, todayIso, seenInRun: new Set() };
+  // Entity rules (RR Settings → Entity Rules), read once per run.
+  const rules = d.loadEntityRules ? await d.loadEntityRules() : undefined;
+  if (rules) summary.entityRulesUpdatedAt = rules.updatedAt ?? (rules.isDefault ? "default" : null);
+  const ctx = { mode, dryRun, todayIso, seenInRun: new Set(), rules };
   const samples = [];
   let restartedFromOne = false;
   let prevFirstCode = null;

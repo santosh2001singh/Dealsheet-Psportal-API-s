@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { runSystemsDealSheetSync, comparable } = require("./systemsDealSheetSync");
+const { normalizeEntityRules } = require("./systemsEntityRules");
 
 const base = {
   PlacementCode: "PLC-1", Email: "a@x.com", ApplicantName: "A", PlacementType: "Recurring Revenue",
@@ -15,7 +16,7 @@ const base = {
  * In-memory stand-ins: a paged CEIPAL report, a BigQuery table that sees its own writes, a Firestore
  * checkpoint, and a clock that can be advanced to exhaust the time budget.
  */
-function deps({ records, latest = [], nextSeq = 1000, pageSize = 100, table, checkpoints, failCheckpointOnce = false }) {
+function deps({ records, latest = [], nextSeq = 1000, pageSize = 100, table, checkpoints, failCheckpointOnce = false, entityRules = null }) {
   const written = [];
   const minted = [];
   const stored = table ?? [...latest];
@@ -64,9 +65,34 @@ function deps({ records, latest = [], nextSeq = 1000, pageSize = 100, table, che
       },
       fetchEmployeeDirectoryByEmails: async () => new Map([["rec@cynetsystems.com", { employeeId: "CY100", externalId: "X1" }]]),
       fetchDealRecruiterHierarchyByPlacementId: async () => new Map([["PLC-1", { RM: "WS RM", RM_EMP_NO: "CY200" }]]),
+      loadEntityRules: async () => entityRules ?? normalizeEntityRules(null),
     },
   };
 }
+
+test("entity rules from Firestore decide ENTITY on insert: SKU E... -> EGOV, client beats SKU", async () => {
+  const entityRules = normalizeEntityRules({
+    entities: ["SYSTEMS", "HEALTH", "CANADA", "EGOV"],
+    rules: [
+      { type: "skuPrefix", value: "E", entity: "EGOV" },
+      { type: "client", value: "Acme", entity: "HEALTH" },
+    ],
+  });
+  const { d, written } = deps({
+    entityRules,
+    records: [
+      { ...base, PlacementCode: "PLC-1", SKUNumber: "E661_E1033", Client: "State of X" },
+      { ...base, PlacementCode: "PLC-2", SKUNumber: "E700", Client: "Acme" },
+      { ...base, PlacementCode: "PLC-3", SKUNumber: "S1", Client: "Other" },
+    ],
+  });
+  const s = await runSystemsDealSheetSync({ mode: "insert", todayIso: "2026-11-18" }, d);
+  const byId = Object.fromEntries(written.map((w) => [w.PLACEMENT_ID, w.ENTITY]));
+  assert.deepEqual(byId, { "PLC-1": "EGOV", "PLC-2": "HEALTH", "PLC-3": "SYSTEMS" });
+  assert.equal(s.egov, 1);
+  assert.equal(s.health, 1);
+  assert.equal(s.systems, 1);
+});
 
 const many = (n) => Array.from({ length: n }, (_, i) => ({ ...base, PlacementCode: `PLC-${i + 1}` }));
 

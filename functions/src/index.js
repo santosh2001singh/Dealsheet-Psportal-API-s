@@ -41,6 +41,32 @@ const { transformOfferRejectedEndedRowsForBigQuery } = require("./offerRejectedR
 const { assignNewContractIdForPlacement } = require("./contractIdOverride");
 const { runAitaWebhookSyncHealth } = require("./aitaWebhook");
 const { runSystemsDealSheetSync } = require("./systemsDealSheetSync");
+const { loadEntityRules } = require("./systemsEntityRules");
+const { reconcileSystemsEntities } = require("./systemsEntityReconcile");
+
+/** Firestore marker (dealSheetSyncCheckpoints/<key>): the entity-rules version last applied. */
+const SYSTEMS_ENTITY_MARKER_KEY = "systems-entity-rules";
+
+/**
+ * Re-check ENTITY on every stored Systems row against the current rules (systemsEntityReconcile.js),
+ * under its own lock so the sync trigger and the watcher never run the UPDATEs at the same time.
+ * Records the rules version applied, so the watcher does nothing until a rule changes again.
+ */
+async function runSystemsEntityReconcile(label) {
+  const { getCheckpointRef } = require("./firestoreWorkspace");
+  const { ran, result } = await withRunLock("systems-entity-reconcile", { label }, async () => {
+    const rules = await loadEntityRules();
+    const summary = await reconcileSystemsEntities({ rules });
+    await getCheckpointRef(SYSTEMS_ENTITY_MARKER_KEY).set(
+      { appliedRulesUpdatedAt: rules.updatedAt ?? null, appliedAt: new Date().toISOString(), lastSummary: summary },
+      { merge: true }
+    );
+    logLine(`[${label}] entity reconcile ${JSON.stringify(summary)}`);
+    return summary;
+  });
+  if (!ran) logLine(`[${label}] entity reconcile SKIPPED: another reconcile is running.`);
+  return ran ? result : { skipped: true };
+}
 const {
   DNA_BACKUP_CREATED_DATE_FROM,
   DNA_BACKUP_SUBMITTAL_CODES,
@@ -1508,7 +1534,43 @@ exports.dealSheetSyncTriggerSystems = onSchedule(
         logLine(`[${label}] SKIPPED: another systems ${mode} run is still in progress.`);
         return { skipped: true, reason: "run already in progress" };
       }
+      // Every run also re-checks ENTITY on the rows already stored (entity rules, 2026-12-14). A
+      // failure here is logged, not thrown: the CEIPAL rows of this run are already written.
+      try {
+        result.entityReconcile = await runSystemsEntityReconcile(label);
+      } catch (err) {
+        logError(`[${label}] entity reconcile failed: ${err?.message || err}`);
+      }
       return result;
     });
+  }
+);
+
+/**
+ * Applies a changed entity rule within minutes (2026-12-14). A super admin edits the rules in the RR
+ * dashboard (workspaces/{ws}/settings/systemsEntityRules); every 5 minutes this compares the
+ * document's updatedAt with the version last applied and, only when it changed, re-checks ENTITY on
+ * the rows already in cynet_systems_deal_sheet and all_CS_data_runrate. Otherwise it costs one
+ * Firestore read pair and no BigQuery.
+ */
+exports.systemsEntityRulesWatcher = onSchedule(
+  {
+    schedule: "*/5 * * * *",
+    timeZone: "America/New_York",
+    region: REGION,
+    timeoutSeconds: 540,
+    memory: SCHEDULE_MEMORY,
+  },
+  async () => {
+    const label = "systemsEntityRulesWatcher";
+    const { getCheckpointRef } = require("./firestoreWorkspace");
+    const rules = await loadEntityRules();
+    const marker = (await getCheckpointRef(SYSTEMS_ENTITY_MARKER_KEY).get()).data() || {};
+    const current = rules.updatedAt ?? null;
+    if (current === (marker.appliedRulesUpdatedAt ?? null) && marker.appliedAt) {
+      return { skipped: true, reason: "rules unchanged" };
+    }
+    logLine(`[${label}] entity rules changed (${marker.appliedRulesUpdatedAt ?? "never applied"} -> ${current ?? "default"}); reconciling`);
+    return runSystemsEntityReconcile(label);
   }
 );

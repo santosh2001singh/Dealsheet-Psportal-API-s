@@ -261,8 +261,11 @@ async function queryObjects(sql, maxResults) {
 async function runDml(sql) {
   const [job] = await bigquery.createQueryJob({ query: sql });
   await job.getQueryResults();
-  const stats = job.metadata?.statistics?.query?.dmlStats || {};
-  return Number(stats.updatedRowCount ?? stats.insertedRowCount ?? stats.deletedRowCount ?? 0);
+  const query = job.metadata?.statistics?.query || {};
+  const stats = query.dmlStats || {};
+  // dmlStats is not always on the job metadata; numDmlAffectedRows is (an UPDATE ... FROM UNNEST
+  // reported 0 through dmlStats while it changed 41 rows, 2026-12-14).
+  return Number(stats.updatedRowCount ?? stats.insertedRowCount ?? stats.deletedRowCount ?? query.numDmlAffectedRows ?? 0);
 }
 
 function resolveBqDatasetTable(options = {}) {
