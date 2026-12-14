@@ -447,10 +447,10 @@ function applyFtPaymentTerms(row) {
 }
 
 /**
- * FT DEAL NEW_HIRE_DATE = the moment the placement first lands in BigQuery (business rule, Dec
- * 2026). Permanent hires often go straight to STARTED in Nexus with no BOOKED note, so the BOOKED
- * rule left them blank; for FT the BOOKED / OFFER_REJECTED notes are ignored entirely (the enricher
- * returns null for FT) and the first insert stamps the time instead.
+ * FT DEAL NEW_HIRE_DATE fallback = the moment the placement first lands in BigQuery (business rule,
+ * Dec 2026). The enricher gives FT the earliest OFFERED note (2026-12-14); permanent hires that skip
+ * OFFERED (e.g. straight to OFFER_ACCEPTED / PERM_STARTS) come back null, and the first insert stamps
+ * the time instead. BOOKED / OFFER_REJECTED notes are ignored for FT.
  *
  * Fill-if-empty, first insert only: an update-append (`__CARRIED_FORWARD_UPDATE`) carries the
  * baseline's value through applyNewHireDateFreeze and is never re-stamped. EXTENSION rows untouched.
@@ -1701,10 +1701,34 @@ function resolveOfferRejectedDateFromSubmittalNotes(notes) {
 }
 
 /**
+ * Earliest OFFERED ("Offered/Contract Sent") job-submittal-note created_date: the moment the offer
+ * went out. created_date, like OFFER_REJECTED / SENT_TO_CLIENT — it is the event time.
+ * @param {object[]} notes
+ * @returns {string|null}
+ */
+function resolveOfferedDateFromSubmittalNotes(notes) {
+  if (!notes || notes.length === 0) return null;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  let earliestRaw = null;
+  for (const note of notes) {
+    if (submittalNoteStatusCode(note) !== "OFFERED") continue;
+    const raw = note?.created_date ?? note?.modified_date;
+    if (raw == null || String(raw).trim() === "") continue;
+    const ms = Date.parse(String(raw).trim());
+    if (!Number.isFinite(ms) || ms >= earliestMs) continue;
+    earliestMs = ms;
+    earliestRaw = String(raw).trim();
+  }
+  return earliestRaw;
+}
+
+/**
  * NEW_HIRE_DATE from submittal notes for DEAL rows only; EXTENSION always null.
- * DID NOT ACCEPT DEAL rows take the day the offer was rejected (earliest OFFER_REJECTED note,
- * business rule Oct 2026) — such a deal is never BOOKED, so the BOOKED rule left it null. A DID NOT
- * ACCEPT EXTENSION is untouched: it keeps the contract's hire date it inherited.
+ * FT and DID NOT ACCEPT DEAL rows take the day the offer went out (earliest OFFERED note, business
+ * rule Dec 2026). FT with no OFFERED note returns null, so the first insert stamps the insert time
+ * (applyFtNewHireDateOnFirstInsert); BOOKED / OFFER_REJECTED are ignored for FT. DID NOT ACCEPT with
+ * no OFFERED note falls back to the rejection (earliest OFFER_REJECTED, the Oct 2026 rule). A DID
+ * NOT ACCEPT EXTENSION is untouched: it keeps the contract's hire date it inherited.
  * For DID NOT START (cancelled) DEAL rows without a BOOKED note, falls back to the
  * submittal top-level modified_date (fill-if-empty). This value is frozen thereafter
  * by applyNewHireDateFreeze once it lands on the baseline row.
@@ -1717,9 +1741,11 @@ function resolveOfferRejectedDateFromSubmittalNotes(notes) {
 function resolveNewHireDateForDealRow(dealType, notes, placementStatus, submittalRow, placementType) {
   const key = dealType == null ? "" : String(dealType).trim().toUpperCase();
   if (key !== "DEAL") return null;
-  // FT: never from notes — stamped with the first-insert time (applyFtNewHireDateOnFirstInsert).
-  if (isFtPlacementRow({ PLACEMENT_TYPE: placementType })) return null;
+  // FT: OFFERED only; without it the first insert stamps the insert time (applyFtNewHireDateOnFirstInsert).
+  if (isFtPlacementRow({ PLACEMENT_TYPE: placementType })) return resolveOfferedDateFromSubmittalNotes(notes);
   if (isDidNotAcceptPlacementStatus(placementStatus)) {
+    const offered = resolveOfferedDateFromSubmittalNotes(notes);
+    if (offered != null) return offered;
     const rejected = resolveOfferRejectedDateFromSubmittalNotes(notes);
     if (rejected != null) return rejected;
   }
@@ -2205,6 +2231,7 @@ module.exports = {
   resolveNewHireDateForDealRow,
   applyFtNewHireDateOnFirstInsert,
   resolveOfferRejectedDateFromSubmittalNotes,
+  resolveOfferedDateFromSubmittalNotes,
   resolveStartAndOfferTimeDates,
   isDidNotAcceptPlacementStatus,
   resolveExtensionDateForExtensionRow,

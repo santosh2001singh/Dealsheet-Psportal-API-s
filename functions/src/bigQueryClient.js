@@ -1826,6 +1826,16 @@ function applyNewHireDateFreeze(incomingRow, baselineRow) {
   if (isEmptyDateFieldValue(baselineRow.NEW_HIRE_DATE)) {
     return { row: incomingRow, frozen: false };
   }
+  // A DEAL that TURNS DID NOT ACCEPT (e.g. BOOKED, then rejected) re-takes the enricher's value
+  // once — the earliest OFFERED note (Dec 2026 rule). From then on the baseline is DNA and frozen.
+  if (
+    normalizeDealTypeKey(incomingRow.DEAL_TYPE) === "DEAL"
+    && isDidNotAcceptPlacementStatus(incomingRow.PLACEMENT_STATUS)
+    && !isDidNotAcceptPlacementStatus(baselineRow.PLACEMENT_STATUS)
+    && !isEmptyDateFieldValue(incomingRow.NEW_HIRE_DATE)
+  ) {
+    return { row: incomingRow, frozen: false };
+  }
   return {
     row: { ...incomingRow, NEW_HIRE_DATE: baselineRow.NEW_HIRE_DATE },
     frozen: true,
