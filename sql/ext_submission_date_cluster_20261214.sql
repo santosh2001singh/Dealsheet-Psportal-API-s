@@ -273,3 +273,108 @@ SET RECRUITER_CLUSTER_REGION = IF(STRPOS(IFNULL(RECRUITER_CLUSTER_REGION,''),'@'
     PLACEMENT_TARGET = IF(PLACEMENT_TARGET IS NULL, NULL, 'NA'),
     RECRUITER_TARGET = IF(RECRUITER_TARGET IS NULL, NULL, 'NA')
 WHERE ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_runrate`);
+
+-- ================= Part 5 (2026-12-15): pre-2025 start/submission -> September 2025 cluster =================
+-- Replaces Part 4's blanks (user rule 2026-12-15). Result: deal sheet 505 rows, all_CH_data_runrate 292 rows
+-- (36 ours + 256 data-team); CHC8644 rows with original start 2026-07-05 (3 ds + 1 rr) held. Targets 'NA'.
+-- Resolver SQL (tmp_20261215_pre2025_resolved) = buildClusterRegionResolvedSql('tmp_20261215_pre2025_src').
+-- 2026-12-15: deal-sheet-shaped source for the rows blanked on 2026-12-14 (pre-2025 submission).
+-- Key = 'ds:'/'rr:' + row ID. START_DATE = own start, INITIAL_START_DATE = original start (internal format).
+CREATE OR REPLACE TABLE `cynetdatabase.rr_project_data.tmp_20261215_pre2025_src` AS
+WITH cols AS (
+  SELECT 'ds' AS t, d.ID, d.PLACEMENT_ID, d.RECRUITER_CLUSTER_REGION, d.CLIENT_CLUSTER_REGION, d.CLUSTER_TYPE,
+    d.ASSIGNMENT_RECRUITER_EMAIL, d.PARENT_CLIENT_NAME, d.NEXUS_PARENT_CLIENT_ID, d.MSP_NAME, d.CLIENT_STATE, d.OFFERING,
+    d.DEAL_TYPE, d.SUBMISSION_DATE, d.START_DATE, d.EXTENSION_START_DATE, d.INITIAL_START_DATE, d.EXTENSION_DATE, d.LAST_UPDATED, d.EDIT_DATE
+  FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d
+  WHERE d.ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_deal_sheet`)
+  UNION ALL
+  SELECT 'rr', d.ID, d.PLACEMENT_ID, d.RECRUITER_CLUSTER_REGION, d.CLIENT_CLUSTER_REGION, d.CLUSTER_TYPE,
+    d.ASSIGNMENT_RECRUITER_EMAIL, d.PARENT_CLIENT_NAME, d.NEXUS_PARENT_CLIENT_ID, d.MSP_NAME, d.CLIENT_STATE, d.OFFERING,
+    d.DEAL_TYPE, d.SUBMISSION_DATE, d.START_DATE, d.EXTENSION_START_DATE, d.INITIAL_START_DATE, d.EXTENSION_DATE, d.LAST_UPDATED, d.EDIT_DATE
+  FROM `cynetdatabase.rr_project_data.all_CH_data_runrate` d
+  WHERE d.ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_runrate`)
+)
+SELECT
+  CONCAT(t, ':', ID) AS DEAL_SHEET_ID, t AS SRC, ID AS ROW_ID, PLACEMENT_ID,
+  RECRUITER_CLUSTER_REGION, CLIENT_CLUSTER_REGION, CLUSTER_TYPE,
+  ASSIGNMENT_RECRUITER_EMAIL, PARENT_CLIENT_NAME, NEXUS_PARENT_CLIENT_ID, MSP_NAME, CLIENT_STATE, OFFERING,
+  -- data-team rows: an EXTENSION_START_DATE marks an extension (as in the 2026-12-02 fill)
+  IF(PLACEMENT_ID IS NULL AND EXTENSION_START_DATE IS NOT NULL, 'EXTENSION', DEAL_TYPE) AS DEAL_TYPE,
+  SUBMISSION_DATE,
+  COALESCE(EXTENSION_START_DATE, START_DATE) AS START_DATE,
+  IF(PLACEMENT_ID IS NULL, START_DATE, INITIAL_START_DATE) AS INITIAL_START_DATE,
+  EXTENSION_DATE, LAST_UPDATED, EDIT_DATE
+FROM cols;
+
+-- 2026-12-15 plan: Sept-2025 cluster for the rows blanked 2026-12-14 (pre-2025 submission).
+-- Resolver (Step 0: start or submission < 2025-01-01 -> 2025-09-30) + renamed-client alias on the 2025-09-01 snapshot.
+-- CHC8644 rows with original start 2026-07-05 (submission 2022) are held for the user.
+CREATE OR REPLACE TABLE `cynetdatabase.rr_project_data.tmp_20261215_pre2025_plan` AS
+WITH alias AS (
+  SELECT * FROM UNNEST([
+    STRUCT('NYCHH' AS old_up, 'NYC Health + Hospitals' AS new_name),
+    STRUCT('NY PRESBYTERIAN - C', 'NewYork-Presbyterian Brooklyn Methodist Hospital - C'),
+    STRUCT('NY PRESBYTERIAN - NH', 'NewYork-Presbyterian Brooklyn Methodist Hospital - NH')])
+),
+sep AS (
+  SELECT Client_Name, State, TRIM(Cluster_Code) code, TRIM(Cluster_Type) ctype
+  FROM `cynetdatabase.Cluster_Data.new_cluster_model` WHERE Date = '2025-09-01'
+),
+alias_fill AS (
+  SELECT s.DEAL_SHEET_ID, ANY_VALUE(sp.code) code, ANY_VALUE(sp.ctype) ctype, COUNT(DISTINCT sp.code) n_codes
+  FROM `cynetdatabase.rr_project_data.tmp_20261215_pre2025_src` s
+  JOIN alias a ON a.old_up = UPPER(TRIM(s.PARENT_CLIENT_NAME))
+  JOIN sep sp ON sp.Client_Name = a.new_name
+    AND UPPER(TRIM(s.CLIENT_STATE)) IN UNNEST(SPLIT(UPPER(REPLACE(sp.State, ' ', '')), '/'))
+  GROUP BY 1
+),
+ids AS (
+  SELECT ID, CONTRACT_ID FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+  UNION DISTINCT
+  SELECT ID, CONTRACT_ID FROM `cynetdatabase.rr_project_data.all_CH_data_runrate`
+)
+SELECT
+  s.SRC, s.ROW_ID AS ID, s.PLACEMENT_ID, i.CONTRACT_ID, s.PARENT_CLIENT_NAME, s.CLIENT_STATE,
+  DATE(s.SUBMISSION_DATE) AS SUB, s.INITIAL_START_DATE, s.START_DATE AS OWN_START,
+  r.recruiter_code AS NEW_RECRUITER_CLUSTER_REGION,
+  IF(r.client_code IS NULL AND af.n_codes = 1, af.code, r.client_code) AS NEW_CLIENT_CLUSTER_REGION,
+  IF(r.client_code IS NULL AND af.n_codes = 1, af.ctype, r.client_cluster_type) AS NEW_CLUSTER_TYPE,
+  'NA' AS NEW_PLACEMENT_TARGET, 'NA' AS NEW_RECRUITER_TARGET,
+  r.recruiter_code_source, IF(r.client_code IS NULL AND af.n_codes = 1, 'new_cluster_model 2025-09-01 (renamed client)', r.client_code_source) AS client_code_source,
+  r.programme, r.why_blank,
+  IFNULL(i.CONTRACT_ID = 'CHC8644' AND s.INITIAL_START_DATE >= '2025-01-01', FALSE) AS HELD
+FROM `cynetdatabase.rr_project_data.tmp_20261215_pre2025_src` s
+JOIN `cynetdatabase.rr_project_data.tmp_20261215_pre2025_resolved` r USING (DEAL_SHEET_ID)
+LEFT JOIN alias_fill af USING (DEAL_SHEET_ID)
+LEFT JOIN (SELECT ID, ANY_VALUE(CONTRACT_ID) CONTRACT_ID FROM ids GROUP BY ID) i ON i.ID = s.ROW_ID;
+
+-- 2026-12-15 backup of the current (blank) state of the rows about to be filled.
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261215_pre2025_sept_deal_sheet` AS
+SELECT ID, DEAL_SHEET_ID, PLACEMENT_ID, SUBMISSION_DATE, START_DATE, RECRUITER_CLUSTER_REGION, CLIENT_CLUSTER_REGION, CLUSTER_TYPE,
+       PLACEMENT_TARGET, RECRUITER_TARGET, CURRENT_TIMESTAMP() BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+WHERE ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_deal_sheet`);
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261215_pre2025_sept_runrate` AS
+SELECT ID, DEAL_SHEET_ID, PLACEMENT_ID, SUBMISSION_DATE, START_DATE, RECRUITER_CLUSTER_REGION, CLIENT_CLUSTER_REGION, CLUSTER_TYPE,
+       PLACEMENT_TARGET, RECRUITER_TARGET, CURRENT_TIMESTAMP() BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.all_CH_data_runrate`
+WHERE ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_runrate`);
+
+-- 2026-12-15 apply: fill-if-empty from tmp_20261215_pre2025_plan (HELD rows skipped). Targets -> 'NA'.
+UPDATE `cynetdatabase.rr_project_data.cynet_health_deal_sheet` t
+SET RECRUITER_CLUSTER_REGION = IF(TRIM(IFNULL(t.RECRUITER_CLUSTER_REGION, '')) = '', p.NEW_RECRUITER_CLUSTER_REGION, t.RECRUITER_CLUSTER_REGION),
+    CLIENT_CLUSTER_REGION    = IF(TRIM(IFNULL(t.CLIENT_CLUSTER_REGION, '')) = '', p.NEW_CLIENT_CLUSTER_REGION, t.CLIENT_CLUSTER_REGION),
+    CLUSTER_TYPE             = IF(TRIM(IFNULL(t.CLUSTER_TYPE, '')) = '', p.NEW_CLUSTER_TYPE, t.CLUSTER_TYPE),
+    PLACEMENT_TARGET = p.NEW_PLACEMENT_TARGET,
+    RECRUITER_TARGET = p.NEW_RECRUITER_TARGET
+FROM `cynetdatabase.rr_project_data.tmp_20261215_pre2025_plan` p
+WHERE p.SRC = 'ds' AND NOT p.HELD AND t.ID = p.ID;
+
+UPDATE `cynetdatabase.rr_project_data.all_CH_data_runrate` t
+SET RECRUITER_CLUSTER_REGION = IF(TRIM(IFNULL(t.RECRUITER_CLUSTER_REGION, '')) = '', p.NEW_RECRUITER_CLUSTER_REGION, t.RECRUITER_CLUSTER_REGION),
+    CLIENT_CLUSTER_REGION    = IF(TRIM(IFNULL(t.CLIENT_CLUSTER_REGION, '')) = '', p.NEW_CLIENT_CLUSTER_REGION, t.CLIENT_CLUSTER_REGION),
+    CLUSTER_TYPE             = IF(TRIM(IFNULL(t.CLUSTER_TYPE, '')) = '', p.NEW_CLUSTER_TYPE, t.CLUSTER_TYPE),
+    PLACEMENT_TARGET = p.NEW_PLACEMENT_TARGET,
+    RECRUITER_TARGET = p.NEW_RECRUITER_TARGET
+FROM `cynetdatabase.rr_project_data.tmp_20261215_pre2025_plan` p
+WHERE p.SRC = 'rr' AND NOT p.HELD AND t.ID = p.ID;

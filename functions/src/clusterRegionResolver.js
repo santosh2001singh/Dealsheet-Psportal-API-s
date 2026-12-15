@@ -8,11 +8,15 @@
  *
  * Scope is cynet_health_deal_sheet only — see CLUSTER_REGION_TABLE_IDS.
  *
- * Step 0 — SUBMISSION_DATE before 2025-01-01 (CLUSTER_RULES_START_SUBMISSION_DATE): no cluster.
- *   Recruiter code, client code and CLUSTER_TYPE resolve blank and both targets "NA", for DEAL
- *   and EXTENSION alike (user rule 2026-12-14). This departs from the RR-Dashboard report, which
- *   still credits pre-2025 submissions to the cluster in force on 2025-10-31 — the pre-2025
- *   fallbacks described below therefore only matter for rows with no SUBMISSION_DATE.
+ * Step 0 — pre-cluster placements (user rule 2026-12-15): original start (INITIAL_START_DATE, else
+ *   START_DATE) OR SUBMISSION_DATE before 2025-01-01 (CLUSTER_RULES_START_DATE). Both sides read
+ *   September 2025 (PRE_CLUSTER_REFERENCE_DATE): the recruiter's log code in force on that date and
+ *   the client's new_cluster_model row in force on it (the 2025-09-01 snapshot), with the type from
+ *   that row. Every other date rule below (Government submission date, post-June extension,
+ *   health_system_cluster window, Regional era, national / Government alignment) is skipped, so
+ *   these rows are always Cluster/Government, never Regional, and both targets are "NA".
+ *   Replaces the 2026-12-14 rule that left pre-2025 submissions blank. The RR-Dashboard report
+ *   reads 2025-10-31 instead (no client snapshot exists for October, so the client side agrees).
  *
  * Step 1 — recruiter's CLUSTER (keyed on ASSIGNMENT_RECRUITER_EMAIL) from rr_project_data.Recruiter_Region_logs
  *   since 2026-11-04, as a change log: a blank / NA region is "NA"; an END_DATE on/after 2026-05-31 with
@@ -28,7 +32,7 @@
  *     DEAL            -> START_DATE when >= cutover, else SUBMISSION_DATE, else START_DATE
  *   Lookup (resolveRegionFromHistoryEntries):
  *     latest row on/before the date -> its NEW_CLUSTER. A blank NEW_CLUSTER is a REMOVAL: blank.
- *     nothing yet, date < 2025-01-01 -> the cluster in force on 2025-10-31
+ *     nothing yet, date < 2025-01-01 -> the cluster in force on 2025-09-30 (unreachable after Step 0)
  *     nothing yet otherwise          -> blank (the log starts after the placement)
  *     recruiter not in the log       -> Cluster_Data.rec_cluster (their standing assignment)
  *   OLD_CLUSTER is never used.
@@ -42,7 +46,7 @@
  *      or unknown; the lone "Gov School" slip skipped; latest row in force (tie: Government, then
  *      the narrower state list, then the recruiter's own code); blank when a newer row for the same
  *      MSP dropped the state, or the client's data stopped before the table's did; before the
- *      log: pre-2025 -> the 2025-10-31 row, else the client's earliest row unless the client was
+ *      log: pre-2025 -> the 2025-09-30 row (unreachable after Step 0), else the client's earliest row unless the client was
  *      added to the table later than the table began.
  *   CLUSTER_TYPE comes from (a) or (c); (b) has no type.
  *   d. Regional era (that lookup date >= 2026-06-01): a client the Client Region tab
@@ -147,12 +151,14 @@ const REGIONAL_PROGRAMME_START_DATE = "2026-06-01";
 /** Recruiter and client logs both start here; earlier placements read PRE_LOG_REFERENCE_DATE. */
 const LOG_ERA_START_DATE = "2025-01-01";
 /**
- * The cluster rules start with submissions on this date (user rule 2026-12-14). A placement
- * SUBMITTED before it gets no cluster at all: recruiter code, client code and type are blank
- * (targets "NA"), whatever its extension or start dates are.
+ * The cluster rules start on this date (user rule 2026-12-15). A placement whose original start
+ * OR submission is before it is a pre-cluster placement: both sides read PRE_CLUSTER_REFERENCE_DATE.
  */
-const CLUSTER_RULES_START_SUBMISSION_DATE = "2025-01-01";
-const PRE_LOG_REFERENCE_DATE = "2025-10-31";
+const CLUSTER_RULES_START_DATE = "2025-01-01";
+/** September 2025: the recruiter log and the new_cluster_model snapshot (2025-09-01) in force then. */
+const PRE_CLUSTER_REFERENCE_DATE = "2025-09-30";
+/** Fallback for a pre-2025 lookup date; Step 0 already sends every such row to the same date. */
+const PRE_LOG_REFERENCE_DATE = PRE_CLUSTER_REFERENCE_DATE;
 /** The report reads health_system_cluster only for submissions in this window. */
 const HEALTH_SYSTEM_CLUSTER_WINDOW = Object.freeze({ from: "2025-01-01", to: "2025-05-31" });
 
@@ -190,17 +196,17 @@ const AS_OF_DATE_SOURCE = Object.freeze({
   SUBMISSION_DATE: "SUBMISSION_DATE",
   EXTENSION_DATE: "EXTENSION_DATE",
   START_DATE: "START_DATE",
+  PRE_CLUSTER_REFERENCE: "PRE_CLUSTER_REFERENCE (start or submission before 2025-01-01)",
 });
 
 const RECRUITER_CODE_SOURCE = Object.freeze({
   LOG: "recruiter region log",
-  PRE_LOG_REFERENCE: "log as of 2025-10-31 (pre-2025 placement)",
+  PRE_LOG_REFERENCE: `log as of ${PRE_CLUSTER_REFERENCE_DATE} (pre-2025 placement)`,
   SNAPSHOT: "rec_cluster (not in log)",
   REMOVED: "removed in log",
   BEFORE_LOG: "log starts after placement",
   NO_RECRUITER: "no recruiter email",
   NOT_FOUND: "not in log or rec_cluster",
-  PRE_CLUSTER_SUBMISSION: "submission before 2025-01-01 (no cluster)",
 });
 
 const CLIENT_CODE_SOURCE = Object.freeze({
@@ -214,12 +220,10 @@ const CLIENT_CODE_SOURCE = Object.freeze({
   GOVERNMENT_ALIGNMENT: "client_alignment_enriched Government (Regional era)",
   NATIONAL_ALIGNMENT: "client_alignment_enriched stateless code (Federal / PGOV)",
   NO_MATCH: "no match",
-  PRE_CLUSTER_SUBMISSION: "submission before 2025-01-01 (no cluster)",
 });
 
 const WHY_BLANK = Object.freeze({
   NO_AS_OF_DATE: "no resolvable placement date",
-  PRE_CLUSTER_SUBMISSION: "submission before 2025-01-01 (cluster rules start then)",
   NO_RECRUITER: "no recruiter email",
   RECRUITER_REMOVED: "recruiter removed from cluster in log",
   RECRUITER_BEFORE_LOG: "recruiter log starts after placement",
@@ -553,6 +557,10 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
           -- it is never used in place of a blank INITIAL_START_DATE.
           INITIAL_START_DATE    AS ost,
           DATE(EXTENSION_DATE)  AS ext,
+          -- Step 0: original start or submission before the cluster rules began.
+          IFNULL(DATE(SUBMISSION_DATE) < DATE '${CLUSTER_RULES_START_DATE}', FALSE)
+            OR IFNULL(COALESCE(INITIAL_START_DATE, START_DATE) < DATE '${CLUSTER_RULES_START_DATE}', FALSE)
+            AS pre_cluster,
           ROW_NUMBER() OVER (
             PARTITION BY DEAL_SHEET_ID
             ORDER BY LAST_UPDATED DESC NULLS LAST, EDIT_DATE DESC NULLS LAST
@@ -572,7 +580,8 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         b.*,
         STRPOS(b.offering_up, 'ALLIED') > 0 AS is_allied,
         -- Client cluster lookup date: submission, then (extension) the extension date, then start.
-        COALESCE(b.sub, IF(b.is_ext, b.ext, NULL), b.st) AS client_lookup_date,
+        -- A pre-cluster placement reads September 2025 (Step 0).
+        IF(b.pre_cluster, DATE '${PRE_CLUSTER_REFERENCE_DATE}', COALESCE(b.sub, IF(b.is_ext, b.ext, NULL), b.st)) AS client_lookup_date,
         -- isPostJune2026Extension: an extension dated past the cutover on a contract started before
         -- it. A contract started in the Regional era keeps its extensions on the Region rules.
         b.is_ext AND NOT IFNULL(b.ost >= ${cut}, FALSE) AND IFNULL(b.ext >= ${cut}, FALSE) AS post_june_ext,
@@ -644,7 +653,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
       FROM b2 b
       JOIN national_rows n
         ON n.client_id = b.parent_client_id OR (n.client_up != '' AND n.client_up = b.client_up)
-      WHERE b.st >= ${cut}
+      WHERE b.st >= ${cut} AND NOT b.pre_cluster
       GROUP BY 1
     ),
     ncm_rows AS (
@@ -760,6 +769,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ${govTypeSql("ca.ctype")} OR ${govCodeSql("ca.code")} OR ga.DEAL_SHEET_ID IS NOT NULL AS client_gov_a,
         -- resolveAlignmentAsOfDate
         CASE
+          WHEN b.pre_cluster THEN DATE '${PRE_CLUSTER_REFERENCE_DATE}'
           WHEN (${govTypeSql("ca.ctype")} OR ${govCodeSql("ca.code")} OR ga.DEAL_SHEET_ID IS NOT NULL)
             AND b.sub IS NOT NULL THEN b.sub
           WHEN b.is_ext AND b.post_june_ext THEN COALESCE(b.sub, b.ost, b.st)
@@ -857,6 +867,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ON TRIM(h.Client_Name) = CASE UPPER(b.client_raw) ${aliasCases} ELSE b.client_raw END
        AND (TRIM(h.State) = b.state_raw OR UPPER(TRIM(h.State)) = 'ALL')
       WHERE b.sub BETWEEN DATE '${HEALTH_SYSTEM_CLUSTER_WINDOW.from}' AND DATE '${HEALTH_SYSTEM_CLUSTER_WINDOW.to}'
+        AND NOT b.pre_cluster
         AND b.client_raw != '' AND b.state_raw != ''
         AND UPPER(TRIM(h.Client_Name)) != 'THERAPY'
         AND TRIM(IFNULL(h.Cluster_Code, '')) != ''
@@ -919,7 +930,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
     client_log_req AS (
       SELECT
         DEAL_SHEET_ID, client_up,
-        IF(is_ext, COALESCE(ext, st), COALESCE(sub, st)) AS as_of_date
+        IF(pre_cluster, DATE '${PRE_CLUSTER_REFERENCE_DATE}', IF(is_ext, COALESCE(ext, st), COALESCE(sub, st))) AS as_of_date
       FROM b2
     ),
     client_log_pick AS (
@@ -952,10 +963,11 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         b.parent_client_id,
         b.client_lookup_date,
         b.post_june_ext,
-        IFNULL(b.sub < DATE '${CLUSTER_RULES_START_SUBMISSION_DATE}', FALSE) AS pre_cluster_submission,
+        b.pre_cluster,
         r.as_of_date,
         CASE
           WHEN r.as_of_date IS NULL THEN NULL
+          WHEN b.pre_cluster THEN '${AS_OF_DATE_SOURCE.PRE_CLUSTER_REFERENCE}'
           WHEN r.as_of_date = b.sub THEN '${AS_OF_DATE_SOURCE.SUBMISSION_DATE}'
           WHEN r.as_of_date = b.ext THEN '${AS_OF_DATE_SOURCE.EXTENSION_DATE}'
           ELSE '${AS_OF_DATE_SOURCE.START_DATE}'
@@ -990,6 +1002,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         x.*,
         -- isRegionalProgramRow
         x.is_health
+          AND NOT x.pre_cluster
           AND NOT x.client_gov
           AND NOT x.post_june_ext
           AND (x.as_of_date >= ${cut} OR x.recruiter_on_spot) AS is_regional
@@ -1007,16 +1020,14 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
       p.as_of_date,
       p.as_of_date_source,
       p.client_lookup_date,
-      -- Submitted before the cluster rules began: no cluster on either side (CLUSTER_RULES_START_SUBMISSION_DATE).
-      IF(p.pre_cluster_submission, NULL,
-        IF(p.is_regional, p.recruiter_region, ${displayCodeSql("p.recruiter_cluster")})) AS recruiter_code,
+      IF(p.is_regional, p.recruiter_region, ${displayCodeSql("p.recruiter_cluster")}) AS recruiter_code,
       CASE
-        WHEN p.pre_cluster_submission THEN '${RECRUITER_CODE_SOURCE.PRE_CLUSTER_SUBMISSION}'
+        WHEN p.pre_cluster AND p.recruiter_code_source = '${RECRUITER_CODE_SOURCE.LOG}'
+          THEN '${RECRUITER_CODE_SOURCE.PRE_LOG_REFERENCE}'
         WHEN p.is_regional AND p.recruiter_region IS NULL THEN 'no log code for Regional row'
         ELSE p.recruiter_code_source
       END AS recruiter_code_source,
       CASE
-        WHEN p.pre_cluster_submission THEN NULL
         WHEN p.national_code IS NOT NULL THEN p.national_code
         WHEN NOT p.is_regional THEN
           ${displayCodeSql("p.client_cluster")}
@@ -1024,7 +1035,6 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ELSE COALESCE(p.client_log_code, p.client_region_alignment)
       END AS client_code,
       CASE
-        WHEN p.pre_cluster_submission THEN '${CLIENT_CODE_SOURCE.PRE_CLUSTER_SUBMISSION}'
         WHEN p.national_code IS NOT NULL THEN '${CLIENT_CODE_SOURCE.NATIONAL_ALIGNMENT}'
         WHEN NOT p.is_regional THEN p.client_cluster_source
         WHEN p.recruiter_on_spot AND p.spot_client_matched THEN '${CLIENT_CODE_SOURCE.SPOT_PROJECT}'
@@ -1033,7 +1043,6 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ELSE '${CLIENT_CODE_SOURCE.NO_MATCH}'
       END AS client_code_source,
       CASE
-        WHEN p.pre_cluster_submission THEN NULL
         WHEN p.national_code IS NOT NULL THEN p.national_code
         WHEN p.is_regional THEN '${PROGRAMME.REGIONAL}'
         ELSE p.client_cluster_model_type
@@ -1047,7 +1056,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ELSE '${PROGRAMME.CLUSTER}'
       END AS programme,
       -- WHY_BLANK: one line naming every side that came back blank, so a gap is actionable.
-      IF(p.pre_cluster_submission, '${WHY_BLANK.PRE_CLUSTER_SUBMISSION}', NULLIF(
+      NULLIF(
         ARRAY_TO_STRING(
           ARRAY(
             SELECT w FROM UNNEST([
@@ -1077,7 +1086,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
           '; '
         ),
         ''
-      )) AS why_blank
+      ) AS why_blank
     FROM programmed p`;
 }
 
@@ -1351,7 +1360,8 @@ module.exports = {
   CLUSTER_TRACE_TABLE_ID,
   REGIONAL_PROGRAMME_START_DATE,
   LOG_ERA_START_DATE,
-  CLUSTER_RULES_START_SUBMISSION_DATE,
+  CLUSTER_RULES_START_DATE,
+  PRE_CLUSTER_REFERENCE_DATE,
   PRE_LOG_REFERENCE_DATE,
   SPOT_PROJECT_CODES,
   PROGRAMME,
