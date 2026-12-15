@@ -1,0 +1,275 @@
+-- 2026-12-14: EXTENSION SUBMISSION_DATE = the contract's date (one per CONTRACT_ID), then cluster/region recomputed.
+-- Target per contract: DEAL row's SUBMISSION_DATE (earliest) > data-team run-rate row (PLACEMENT_ID NULL, earliest START_DATE)
+--   > first extension (lowest PLACEMENT_ID) when the DEAL predates us (e.g. H12599 / CHC17867 -> 2026-01-23 17:44:03 UTC).
+-- Result: deal sheet 341 rows / 137 DEAL_SHEET_IDs / 57 contracts; our run-rate rows 44. Cluster: ds 139 rows, rr 19 rows.
+-- Rollback: UPDATE ... FROM bkp_20261214_ext_submission_deal_sheet / bkp_20261214_ext_submission_runrate ON ID.
+
+-- ---------- step 1: plan ----------
+CREATE TABLE `cynetdatabase.rr_project_data.fix_plan_20261214_ext_submission` AS
+WITH ds AS (
+  SELECT DEAL_SHEET_ID, PLACEMENT_ID, TRIM(CONTRACT_ID) cid, UPPER(TRIM(DEAL_TYPE)) dt, SUBMISSION_DATE sub,
+         START_DATE, EXTENSION_DATE, PLACEMENT_STATUS
+  FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+  WHERE TRIM(IFNULL(CONTRACT_ID,'')) != ''
+),
+deal_sub AS (
+  SELECT cid, MIN(sub) s, COUNT(DISTINCT sub) n FROM ds WHERE dt='DEAL' AND sub IS NOT NULL GROUP BY cid
+),
+dt_sub AS (
+  SELECT TRIM(CONTRACT_ID) cid, ARRAY_AGG(SUBMISSION_DATE IGNORE NULLS ORDER BY START_DATE LIMIT 1)[SAFE_OFFSET(0)] s
+  FROM `cynetdatabase.rr_project_data.all_CH_data_runrate`
+  WHERE PLACEMENT_ID IS NULL AND TRIM(IFNULL(CONTRACT_ID,'')) != '' GROUP BY cid
+),
+first_ext AS (
+  SELECT cid, ARRAY_AGG(sub IGNORE NULLS ORDER BY CAST(PLACEMENT_ID AS INT64), EXTENSION_DATE LIMIT 1)[SAFE_OFFSET(0)] s
+  FROM ds WHERE dt='EXTENSION' GROUP BY cid
+),
+tgt AS (
+  SELECT c.cid,
+    COALESCE(d.s, t.s, f.s) target,
+    CASE WHEN d.s IS NOT NULL THEN 'DEAL' WHEN t.s IS NOT NULL THEN 'DATA_TEAM_RR' ELSE 'FIRST_EXT' END src
+  FROM (SELECT DISTINCT cid FROM ds) c
+  LEFT JOIN deal_sub d USING(cid) LEFT JOIN dt_sub t USING(cid) LEFT JOIN first_ext f USING(cid)
+)
+SELECT g.cid AS CONTRACT_ID, g.target AS TARGET_SUBMISSION_DATE, g.src AS TARGET_SOURCE
+FROM tgt g
+WHERE g.target IS NOT NULL AND EXISTS (
+  SELECT 1 FROM ds e WHERE e.cid = g.cid AND e.dt='EXTENSION' AND (e.sub IS NULL OR e.sub != g.target)
+) OR EXISTS (
+  SELECT 1 FROM `cynetdatabase.rr_project_data.all_CH_data_runrate` r
+  WHERE TRIM(r.CONTRACT_ID) = g.cid AND g.target IS NOT NULL AND r.PLACEMENT_ID IS NOT NULL
+    AND UPPER(TRIM(r.DEAL_TYPE))='EXTENSION' AND (r.SUBMISSION_DATE IS NULL OR r.SUBMISSION_DATE != g.target)
+)
+
+-- ---------- step 2: backups + SUBMISSION_DATE ----------
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261214_ext_submission_deal_sheet` AS
+SELECT d.*, CURRENT_TIMESTAMP() AS BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d
+WHERE TRIM(d.CONTRACT_ID) IN (SELECT CONTRACT_ID FROM `cynetdatabase.rr_project_data.fix_plan_20261214_ext_submission`)
+  AND UPPER(TRIM(d.DEAL_TYPE)) = 'EXTENSION';
+
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261214_ext_submission_runrate` AS
+SELECT r.*, CURRENT_TIMESTAMP() AS BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.all_CH_data_runrate` r
+WHERE TRIM(r.CONTRACT_ID) IN (SELECT CONTRACT_ID FROM `cynetdatabase.rr_project_data.fix_plan_20261214_ext_submission`)
+  AND r.PLACEMENT_ID IS NOT NULL AND UPPER(TRIM(r.DEAL_TYPE)) = 'EXTENSION';
+
+UPDATE `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d
+SET SUBMISSION_DATE = p.TARGET_SUBMISSION_DATE
+FROM `cynetdatabase.rr_project_data.fix_plan_20261214_ext_submission` p
+WHERE TRIM(d.CONTRACT_ID) = p.CONTRACT_ID AND UPPER(TRIM(d.DEAL_TYPE)) = 'EXTENSION'
+  AND (d.SUBMISSION_DATE IS NULL OR d.SUBMISSION_DATE != p.TARGET_SUBMISSION_DATE);
+
+UPDATE `cynetdatabase.rr_project_data.all_CH_data_runrate` r
+SET SUBMISSION_DATE = p.TARGET_SUBMISSION_DATE
+FROM `cynetdatabase.rr_project_data.fix_plan_20261214_ext_submission` p
+WHERE TRIM(r.CONTRACT_ID) = p.CONTRACT_ID AND r.PLACEMENT_ID IS NOT NULL AND UPPER(TRIM(r.DEAL_TYPE)) = 'EXTENSION'
+  AND (r.SUBMISSION_DATE IS NULL OR r.SUBMISSION_DATE != p.TARGET_SUBMISSION_DATE);
+
+-- ---------- step 3: tmp_20261214_ext_sub_resolved(_t) = buildClusterRegionResolvedSql + buildRegionTargetSql (overwrite: true), then scope ----------
+-- Scope: extension DEAL_SHEET_IDs whose SUBMISSION_DATE was fixed (from the backup).
+CREATE OR REPLACE TABLE `cynetdatabase.rr_project_data.tmp_20261214_ext_sub_cluster_scope` AS
+SELECT t.DEAL_SHEET_ID, t.recruiter_code, t.client_code, t.client_cluster_type, t.placement_target, t.recruiter_target,
+       t.as_of_date, t.as_of_date_source, t.why_blank
+FROM `cynetdatabase.rr_project_data.tmp_20261214_ext_sub_resolved_t` t
+WHERE t.DEAL_SHEET_ID IN (
+  SELECT DISTINCT b.DEAL_SHEET_ID FROM `cynetdatabase.rr_project_data.bkp_20261214_ext_submission_deal_sheet` b
+  JOIN `cynetdatabase.rr_project_data.fix_plan_20261214_ext_submission` p ON TRIM(b.CONTRACT_ID) = p.CONTRACT_ID
+  WHERE b.SUBMISSION_DATE IS NULL OR b.SUBMISSION_DATE != p.TARGET_SUBMISSION_DATE
+  UNION DISTINCT
+  SELECT DISTINCT r.DEAL_SHEET_ID FROM `cynetdatabase.rr_project_data.bkp_20261214_ext_submission_runrate` r
+  JOIN `cynetdatabase.rr_project_data.fix_plan_20261214_ext_submission` p ON TRIM(r.CONTRACT_ID) = p.CONTRACT_ID
+  WHERE r.SUBMISSION_DATE IS NULL OR r.SUBMISSION_DATE != p.TARGET_SUBMISSION_DATE
+);
+
+-- ---------- step 4: cluster columns + targets (blank resolution keeps the stored value) ----------
+UPDATE `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d
+SET RECRUITER_CLUSTER_REGION = IFNULL(s.recruiter_code, d.RECRUITER_CLUSTER_REGION),
+    CLIENT_CLUSTER_REGION = IFNULL(s.client_code, d.CLIENT_CLUSTER_REGION),
+    CLUSTER_TYPE = IFNULL(s.client_cluster_type, d.CLUSTER_TYPE),
+    PLACEMENT_TARGET = s.placement_target,
+    RECRUITER_TARGET = s.recruiter_target
+FROM `cynetdatabase.rr_project_data.tmp_20261214_ext_sub_cluster_scope` s
+WHERE d.DEAL_SHEET_ID = s.DEAL_SHEET_ID
+  AND ((s.recruiter_code IS NOT NULL AND IFNULL(TRIM(d.RECRUITER_CLUSTER_REGION),'') != s.recruiter_code)
+    OR (s.client_code IS NOT NULL AND IFNULL(TRIM(d.CLIENT_CLUSTER_REGION),'') != s.client_code)
+    OR (s.client_cluster_type IS NOT NULL AND IFNULL(TRIM(d.CLUSTER_TYPE),'') != s.client_cluster_type)
+    OR IFNULL(d.PLACEMENT_TARGET,'') != s.placement_target OR IFNULL(d.RECRUITER_TARGET,'') != s.recruiter_target);
+
+UPDATE `cynetdatabase.rr_project_data.all_CH_data_runrate` d
+SET RECRUITER_CLUSTER_REGION = IFNULL(s.recruiter_code, d.RECRUITER_CLUSTER_REGION),
+    CLIENT_CLUSTER_REGION = IFNULL(s.client_code, d.CLIENT_CLUSTER_REGION),
+    CLUSTER_TYPE = IFNULL(s.client_cluster_type, d.CLUSTER_TYPE),
+    PLACEMENT_TARGET = s.placement_target,
+    RECRUITER_TARGET = s.recruiter_target
+FROM `cynetdatabase.rr_project_data.tmp_20261214_ext_sub_cluster_scope` s
+WHERE d.DEAL_SHEET_ID = s.DEAL_SHEET_ID AND d.PLACEMENT_ID IS NOT NULL
+  AND ((s.recruiter_code IS NOT NULL AND IFNULL(TRIM(d.RECRUITER_CLUSTER_REGION),'') != s.recruiter_code)
+    OR (s.client_code IS NOT NULL AND IFNULL(TRIM(d.CLIENT_CLUSTER_REGION),'') != s.client_code)
+    OR (s.client_cluster_type IS NOT NULL AND IFNULL(TRIM(d.CLUSTER_TYPE),'') != s.client_cluster_type)
+    OR IFNULL(d.PLACEMENT_TARGET,'') != s.placement_target OR IFNULL(d.RECRUITER_TARGET,'') != s.recruiter_target);
+
+-- ================= Part 2: blank CLUSTER_TYPE where CLIENT_CLUSTER_REGION is set =================
+-- Gov codes -> Government; else new_cluster_model by client + code (state match, latest month on/before SUBMISSION_DATE/START_DATE).
+-- Filled: deal sheet 37 rows, run-rate 66 rows. Unresolved (code only in health_system_cluster, no type): ds 129, rr 51 - left blank (user).
+CREATE OR REPLACE TABLE `cynetdatabase.rr_project_data.tmp_20261214_cluster_type_plan` AS
+WITH rows_ AS (
+  SELECT 'ds' tbl, ID, DEAL_SHEET_ID, PLACEMENT_ID, TRIM(CLIENT_CLUSTER_REGION) code,
+    UPPER(TRIM(PARENT_CLIENT_NAME)) client_up, UPPER(TRIM(IFNULL(CLIENT_STATE,''))) st,
+    COALESCE(DATE(SUBMISSION_DATE), START_DATE) as_of
+  FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+  WHERE TRIM(IFNULL(CLUSTER_TYPE,'')) = '' AND TRIM(IFNULL(CLIENT_CLUSTER_REGION,'')) NOT IN ('','NA')
+  UNION ALL
+  SELECT 'rr', ID, DEAL_SHEET_ID, PLACEMENT_ID, TRIM(CLIENT_CLUSTER_REGION),
+    UPPER(TRIM(PARENT_CLIENT_NAME)), UPPER(TRIM(IFNULL(CLIENT_STATE,''))),
+    COALESCE(DATE(SUBMISSION_DATE), START_DATE)
+  FROM `cynetdatabase.rr_project_data.all_CH_data_runrate`
+  WHERE TRIM(IFNULL(CLUSTER_TYPE,'')) = '' AND TRIM(IFNULL(CLIENT_CLUSTER_REGION,'')) NOT IN ('','NA')
+),
+aliased AS (
+  SELECT r.*, CASE r.client_up WHEN 'NCDAC' THEN 'STATE OF NC' WHEN 'NCDPS' THEN 'STATE OF NC' ELSE r.client_up END model_client
+  FROM rows_ r
+),
+model AS (
+  SELECT TRIM(Cluster_Code) code, UPPER(TRIM(Client_Name)) client_up, UPPER(IFNULL(State,'')) states,
+         DATE(Date) d, TRIM(Cluster_Type) type
+  FROM `cynetdatabase.Cluster_Data.new_cluster_model`
+  WHERE TRIM(IFNULL(Cluster_Type,'')) != ''
+),
+model_pick AS (
+  SELECT a.tbl, a.ID,
+    ARRAY_AGG(m.type ORDER BY
+      IF(a.st != '' AND a.st IN UNNEST(SPLIT(m.states,'/')), 0, 1),
+      IF(m.d <= a.as_of, 0, 1),
+      IF(m.d <= a.as_of, DATE_DIFF(a.as_of, m.d, DAY), DATE_DIFF(m.d, a.as_of, DAY))
+      LIMIT 1)[OFFSET(0)] type
+  FROM aliased a JOIN model m ON m.code = a.code AND m.client_up = a.model_client
+  GROUP BY 1,2
+),
+-- Same DEAL_SHEET_ID with the same client code and a stored type in the deal sheet (run-rate copies).
+ds_known AS (
+  SELECT DEAL_SHEET_ID, TRIM(CLIENT_CLUSTER_REGION) code,
+    ARRAY_AGG(TRIM(CLUSTER_TYPE) ORDER BY LAST_UPDATED DESC LIMIT 1)[OFFSET(0)] type
+  FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+  WHERE TRIM(IFNULL(CLUSTER_TYPE,'')) != '' AND DEAL_SHEET_ID IS NOT NULL
+  GROUP BY 1,2
+)
+SELECT a.tbl, a.ID, a.DEAL_SHEET_ID, a.PLACEMENT_ID, a.code, a.client_up, a.st, a.as_of,
+  CASE
+    WHEN REGEXP_CONTAINS(a.code, r'^(Gov Region|EXC-|PGOV|Federal)') THEN 'Government'
+    WHEN mp.type IS NOT NULL THEN mp.type
+    WHEN k.type IS NOT NULL THEN k.type
+  END AS new_type,
+  CASE
+    WHEN REGEXP_CONTAINS(a.code, r'^(Gov Region|EXC-|PGOV|Federal)') THEN 'gov code'
+    WHEN mp.type IS NOT NULL THEN 'new_cluster_model client+code'
+    WHEN k.type IS NOT NULL THEN 'deal sheet same DEAL_SHEET_ID'
+    ELSE 'UNRESOLVED'
+  END AS type_source
+FROM aliased a
+LEFT JOIN model_pick mp ON mp.tbl = a.tbl AND mp.ID = a.ID
+LEFT JOIN ds_known k ON k.DEAL_SHEET_ID = a.DEAL_SHEET_ID AND k.code = a.code;
+
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261214_cluster_type_fill_deal_sheet` AS
+SELECT d.ID, d.DEAL_SHEET_ID, d.PLACEMENT_ID, d.CLIENT_CLUSTER_REGION, d.CLUSTER_TYPE, CURRENT_TIMESTAMP() BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d
+WHERE d.ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.tmp_20261214_cluster_type_plan` WHERE tbl='ds' AND new_type IS NOT NULL);
+
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261214_cluster_type_fill_runrate` AS
+SELECT r.ID, r.DEAL_SHEET_ID, r.PLACEMENT_ID, r.CLIENT_CLUSTER_REGION, r.CLUSTER_TYPE, CURRENT_TIMESTAMP() BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.all_CH_data_runrate` r
+WHERE r.ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.tmp_20261214_cluster_type_plan` WHERE tbl='rr' AND new_type IS NOT NULL);
+
+UPDATE `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d
+SET CLUSTER_TYPE = p.new_type
+FROM `cynetdatabase.rr_project_data.tmp_20261214_cluster_type_plan` p
+WHERE p.tbl='ds' AND p.new_type IS NOT NULL AND d.ID = p.ID AND TRIM(IFNULL(d.CLUSTER_TYPE,'')) = '';
+
+UPDATE `cynetdatabase.rr_project_data.all_CH_data_runrate` r
+SET CLUSTER_TYPE = p.new_type
+FROM `cynetdatabase.rr_project_data.tmp_20261214_cluster_type_plan` p
+WHERE p.tbl='rr' AND p.new_type IS NOT NULL AND r.ID = p.ID AND TRIM(IFNULL(r.CLUSTER_TYPE,'')) = '';
+
+-- ================= Part 3: client renames in new_cluster_model =================
+-- NYCHH -> NYC Health + Hospitals; NY Presbyterian - C/-NH -> NewYork-Presbyterian Brooklyn Methodist Hospital - C/-NH.
+-- Fresh resolver: tmp_20261214_resolved_v2(_t). Fill-if-empty only: deal sheet 1 row, our run-rate rows 7. Backup bkp_20261214_rename_fill.
+-- 2026-12-14 Part 3: new_cluster_model now uses the real names (NYC Health + Hospitals,
+-- NewYork-Presbyterian Brooklyn Methodist Hospital - C / - NH). Fill-if-empty from a fresh resolver run.
+CREATE OR REPLACE TABLE `cynetdatabase.rr_project_data.tmp_20261214_rename_fill_plan` AS
+WITH r AS (
+  SELECT 'ds' tbl, ID, DEAL_SHEET_ID, RECRUITER_CLUSTER_REGION rec, CLIENT_CLUSTER_REGION cli, CLUSTER_TYPE ty, PLACEMENT_TARGET pt, RECRUITER_TARGET rt, PARENT_CLIENT_NAME c
+  FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+  UNION ALL
+  SELECT 'rr', ID, DEAL_SHEET_ID, RECRUITER_CLUSTER_REGION, CLIENT_CLUSTER_REGION, CLUSTER_TYPE, PLACEMENT_TARGET, RECRUITER_TARGET, PARENT_CLIENT_NAME
+  FROM `cynetdatabase.rr_project_data.all_CH_data_runrate` WHERE PLACEMENT_ID IS NOT NULL
+)
+SELECT r.*, t.recruiter_code, t.client_code, t.client_cluster_type, t.placement_target, t.recruiter_target
+FROM r JOIN `cynetdatabase.rr_project_data.tmp_20261214_resolved_v2_t` t USING (DEAL_SHEET_ID)
+WHERE UPPER(TRIM(r.c)) IN ('NYC HEALTH + HOSPITALS', 'NEWYORK-PRESBYTERIAN BROOKLYN METHODIST HOSPITAL - C',
+                           'NEWYORK-PRESBYTERIAN BROOKLYN METHODIST HOSPITAL - NH')
+  AND ((TRIM(IFNULL(r.rec,'')) = '' AND t.recruiter_code IS NOT NULL)
+    OR (TRIM(IFNULL(r.cli,'')) = '' AND t.client_code IS NOT NULL)
+    OR (TRIM(IFNULL(r.ty,'')) = '' AND t.client_cluster_type IS NOT NULL)
+    OR (TRIM(IFNULL(r.pt,'')) = '' AND t.placement_target IS NOT NULL)
+    OR (TRIM(IFNULL(r.rt,'')) = '' AND t.recruiter_target IS NOT NULL));
+
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261214_rename_fill` AS
+SELECT tbl, ID, DEAL_SHEET_ID, rec, cli, ty, pt, rt, CURRENT_TIMESTAMP() BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.tmp_20261214_rename_fill_plan`;
+
+UPDATE `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d
+SET RECRUITER_CLUSTER_REGION = IF(TRIM(IFNULL(d.RECRUITER_CLUSTER_REGION,''))='', IFNULL(p.recruiter_code, d.RECRUITER_CLUSTER_REGION), d.RECRUITER_CLUSTER_REGION),
+    CLIENT_CLUSTER_REGION    = IF(TRIM(IFNULL(d.CLIENT_CLUSTER_REGION,''))='', IFNULL(p.client_code, d.CLIENT_CLUSTER_REGION), d.CLIENT_CLUSTER_REGION),
+    CLUSTER_TYPE             = IF(TRIM(IFNULL(d.CLUSTER_TYPE,''))='', IFNULL(p.client_cluster_type, d.CLUSTER_TYPE), d.CLUSTER_TYPE),
+    PLACEMENT_TARGET         = IF(TRIM(IFNULL(d.PLACEMENT_TARGET,''))='', IFNULL(p.placement_target, d.PLACEMENT_TARGET), d.PLACEMENT_TARGET),
+    RECRUITER_TARGET         = IF(TRIM(IFNULL(d.RECRUITER_TARGET,''))='', IFNULL(p.recruiter_target, d.RECRUITER_TARGET), d.RECRUITER_TARGET)
+FROM `cynetdatabase.rr_project_data.tmp_20261214_rename_fill_plan` p
+WHERE p.tbl = 'ds' AND d.ID = p.ID;
+
+UPDATE `cynetdatabase.rr_project_data.all_CH_data_runrate` d
+SET RECRUITER_CLUSTER_REGION = IF(TRIM(IFNULL(d.RECRUITER_CLUSTER_REGION,''))='', IFNULL(p.recruiter_code, d.RECRUITER_CLUSTER_REGION), d.RECRUITER_CLUSTER_REGION),
+    CLIENT_CLUSTER_REGION    = IF(TRIM(IFNULL(d.CLIENT_CLUSTER_REGION,''))='', IFNULL(p.client_code, d.CLIENT_CLUSTER_REGION), d.CLIENT_CLUSTER_REGION),
+    CLUSTER_TYPE             = IF(TRIM(IFNULL(d.CLUSTER_TYPE,''))='', IFNULL(p.client_cluster_type, d.CLUSTER_TYPE), d.CLUSTER_TYPE),
+    PLACEMENT_TARGET         = IF(TRIM(IFNULL(d.PLACEMENT_TARGET,''))='', IFNULL(p.placement_target, d.PLACEMENT_TARGET), d.PLACEMENT_TARGET),
+    RECRUITER_TARGET         = IF(TRIM(IFNULL(d.RECRUITER_TARGET,''))='', IFNULL(p.recruiter_target, d.RECRUITER_TARGET), d.RECRUITER_TARGET)
+FROM `cynetdatabase.rr_project_data.tmp_20261214_rename_fill_plan` p
+WHERE p.tbl = 'rr' AND d.ID = p.ID;
+
+-- ================= Part 4: pre-2025 submission -> no cluster =================
+-- Result: deal sheet 508 rows, all_CH_data_runrate 293 rows (ours 37 + data-team). Code: clusterRegionResolver.js Step 0.
+-- 2026-12-14 Part 4: SUBMISSION_DATE before 2025-01-01 -> no cluster (user rule). Blank RECRUITER_CLUSTER_REGION
+-- (cluster codes only: data-team rows that hold a recruiter EMAIL there are left alone), CLIENT_CLUSTER_REGION,
+-- CLUSTER_TYPE; PLACEMENT_TARGET / RECRUITER_TARGET -> 'NA'. Deal sheet + all_CH_data_runrate (ours + data-team).
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_deal_sheet` AS
+SELECT ID, DEAL_SHEET_ID, PLACEMENT_ID, SUBMISSION_DATE, RECRUITER_CLUSTER_REGION, CLIENT_CLUSTER_REGION, CLUSTER_TYPE,
+       PLACEMENT_TARGET, RECRUITER_TARGET, CURRENT_TIMESTAMP() BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+WHERE DATE(SUBMISSION_DATE) < DATE '2025-01-01'
+  AND ((TRIM(IFNULL(RECRUITER_CLUSTER_REGION,'')) != '' AND STRPOS(RECRUITER_CLUSTER_REGION,'@') = 0)
+    OR TRIM(IFNULL(CLIENT_CLUSTER_REGION,'')) != '' OR TRIM(IFNULL(CLUSTER_TYPE,'')) != ''
+    OR TRIM(IFNULL(PLACEMENT_TARGET,'NA')) NOT IN ('NA','') OR TRIM(IFNULL(RECRUITER_TARGET,'NA')) NOT IN ('NA',''));
+
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_runrate` AS
+SELECT ID, DEAL_SHEET_ID, PLACEMENT_ID, SUBMISSION_DATE, RECRUITER_CLUSTER_REGION, CLIENT_CLUSTER_REGION, CLUSTER_TYPE,
+       PLACEMENT_TARGET, RECRUITER_TARGET, CURRENT_TIMESTAMP() BACKED_UP_AT
+FROM `cynetdatabase.rr_project_data.all_CH_data_runrate`
+WHERE DATE(SUBMISSION_DATE) < DATE '2025-01-01'
+  AND ((TRIM(IFNULL(RECRUITER_CLUSTER_REGION,'')) != '' AND STRPOS(RECRUITER_CLUSTER_REGION,'@') = 0)
+    OR TRIM(IFNULL(CLIENT_CLUSTER_REGION,'')) != '' OR TRIM(IFNULL(CLUSTER_TYPE,'')) != ''
+    OR TRIM(IFNULL(PLACEMENT_TARGET,'NA')) NOT IN ('NA','') OR TRIM(IFNULL(RECRUITER_TARGET,'NA')) NOT IN ('NA',''));
+
+UPDATE `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+SET RECRUITER_CLUSTER_REGION = IF(STRPOS(IFNULL(RECRUITER_CLUSTER_REGION,''),'@') > 0, RECRUITER_CLUSTER_REGION, NULL),
+    CLIENT_CLUSTER_REGION = NULL,
+    CLUSTER_TYPE = NULL,
+    PLACEMENT_TARGET = IF(PLACEMENT_TARGET IS NULL, NULL, 'NA'),
+    RECRUITER_TARGET = IF(RECRUITER_TARGET IS NULL, NULL, 'NA')
+WHERE ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_deal_sheet`);
+
+UPDATE `cynetdatabase.rr_project_data.all_CH_data_runrate`
+SET RECRUITER_CLUSTER_REGION = IF(STRPOS(IFNULL(RECRUITER_CLUSTER_REGION,''),'@') > 0, RECRUITER_CLUSTER_REGION, NULL),
+    CLIENT_CLUSTER_REGION = NULL,
+    CLUSTER_TYPE = NULL,
+    PLACEMENT_TARGET = IF(PLACEMENT_TARGET IS NULL, NULL, 'NA'),
+    RECRUITER_TARGET = IF(RECRUITER_TARGET IS NULL, NULL, 'NA')
+WHERE ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.bkp_20261214_pre2025_cluster_runrate`);

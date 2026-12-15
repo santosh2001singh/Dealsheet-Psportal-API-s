@@ -5,6 +5,7 @@ const {
   CLUSTER_REGION_TABLE_IDS,
   CLUSTER_TRACE_TABLE_ID,
   REGIONAL_PROGRAMME_START_DATE,
+  CLUSTER_RULES_START_SUBMISSION_DATE,
   PROGRAMME,
   CLIENT_CODE_SOURCE,
   RECRUITER_CODE_SOURCE,
@@ -105,6 +106,18 @@ test("an unresolvable date falls back to cluster rules rather than claiming Regi
 
 // resolveAlignmentAsOfDate: deals split on the start date at the cutover, extensions past it read
 // the submission, and a Government client always reads the submission.
+test("a submission before 2025-01-01 gets no cluster on either side", () => {
+  assert.equal(CLUSTER_RULES_START_SUBMISSION_DATE, "2025-01-01");
+  const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
+  assert.match(sql, /IFNULL\(b\.sub < DATE '2025-01-01', FALSE\) AS pre_cluster_submission/);
+  assert.match(sql, /IF\(p\.pre_cluster_submission, NULL,\s+IF\(p\.is_regional, p\.recruiter_region/);
+  // client code and type both start with the pre-2025 blank
+  assert.equal((sql.match(/WHEN p\.pre_cluster_submission THEN NULL/g) || []).length, 2);
+  assert.ok(sql.includes(`WHEN p.pre_cluster_submission THEN '${RECRUITER_CODE_SOURCE.PRE_CLUSTER_SUBMISSION}'`));
+  assert.ok(sql.includes(`WHEN p.pre_cluster_submission THEN '${CLIENT_CODE_SOURCE.PRE_CLUSTER_SUBMISSION}'`));
+  assert.ok(sql.includes(`IF(p.pre_cluster_submission, '${WHY_BLANK.PRE_CLUSTER_SUBMISSION}'`));
+});
+
 test("the recruiter as-of date follows the report's cutover splits", () => {
   const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
   assert.match(sql, /AND b\.sub IS NOT NULL THEN b\.sub/, "government client -> submission");

@@ -8,6 +8,12 @@
  *
  * Scope is cynet_health_deal_sheet only — see CLUSTER_REGION_TABLE_IDS.
  *
+ * Step 0 — SUBMISSION_DATE before 2025-01-01 (CLUSTER_RULES_START_SUBMISSION_DATE): no cluster.
+ *   Recruiter code, client code and CLUSTER_TYPE resolve blank and both targets "NA", for DEAL
+ *   and EXTENSION alike (user rule 2026-12-14). This departs from the RR-Dashboard report, which
+ *   still credits pre-2025 submissions to the cluster in force on 2025-10-31 — the pre-2025
+ *   fallbacks described below therefore only matter for rows with no SUBMISSION_DATE.
+ *
  * Step 1 — recruiter's CLUSTER (keyed on ASSIGNMENT_RECRUITER_EMAIL) from rr_project_data.Recruiter_Region_logs
  *   since 2026-11-04, as a change log: a blank / NA region is "NA"; an END_DATE on/after 2026-05-31 with
  *   nothing covering the next day adds "NA" from that day; archived rows are skipped. While that table
@@ -140,6 +146,12 @@ const CLUSTER_TRACE_TABLE_ID = "deal_sheet_cluster_trace";
 const REGIONAL_PROGRAMME_START_DATE = "2026-06-01";
 /** Recruiter and client logs both start here; earlier placements read PRE_LOG_REFERENCE_DATE. */
 const LOG_ERA_START_DATE = "2025-01-01";
+/**
+ * The cluster rules start with submissions on this date (user rule 2026-12-14). A placement
+ * SUBMITTED before it gets no cluster at all: recruiter code, client code and type are blank
+ * (targets "NA"), whatever its extension or start dates are.
+ */
+const CLUSTER_RULES_START_SUBMISSION_DATE = "2025-01-01";
 const PRE_LOG_REFERENCE_DATE = "2025-10-31";
 /** The report reads health_system_cluster only for submissions in this window. */
 const HEALTH_SYSTEM_CLUSTER_WINDOW = Object.freeze({ from: "2025-01-01", to: "2025-05-31" });
@@ -188,6 +200,7 @@ const RECRUITER_CODE_SOURCE = Object.freeze({
   BEFORE_LOG: "log starts after placement",
   NO_RECRUITER: "no recruiter email",
   NOT_FOUND: "not in log or rec_cluster",
+  PRE_CLUSTER_SUBMISSION: "submission before 2025-01-01 (no cluster)",
 });
 
 const CLIENT_CODE_SOURCE = Object.freeze({
@@ -201,10 +214,12 @@ const CLIENT_CODE_SOURCE = Object.freeze({
   GOVERNMENT_ALIGNMENT: "client_alignment_enriched Government (Regional era)",
   NATIONAL_ALIGNMENT: "client_alignment_enriched stateless code (Federal / PGOV)",
   NO_MATCH: "no match",
+  PRE_CLUSTER_SUBMISSION: "submission before 2025-01-01 (no cluster)",
 });
 
 const WHY_BLANK = Object.freeze({
   NO_AS_OF_DATE: "no resolvable placement date",
+  PRE_CLUSTER_SUBMISSION: "submission before 2025-01-01 (cluster rules start then)",
   NO_RECRUITER: "no recruiter email",
   RECRUITER_REMOVED: "recruiter removed from cluster in log",
   RECRUITER_BEFORE_LOG: "recruiter log starts after placement",
@@ -937,6 +952,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         b.parent_client_id,
         b.client_lookup_date,
         b.post_june_ext,
+        IFNULL(b.sub < DATE '${CLUSTER_RULES_START_SUBMISSION_DATE}', FALSE) AS pre_cluster_submission,
         r.as_of_date,
         CASE
           WHEN r.as_of_date IS NULL THEN NULL
@@ -991,10 +1007,16 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
       p.as_of_date,
       p.as_of_date_source,
       p.client_lookup_date,
-      IF(p.is_regional, p.recruiter_region, ${displayCodeSql("p.recruiter_cluster")}) AS recruiter_code,
-      IF(p.is_regional AND p.recruiter_region IS NULL, 'no log code for Regional row', p.recruiter_code_source)
-        AS recruiter_code_source,
+      -- Submitted before the cluster rules began: no cluster on either side (CLUSTER_RULES_START_SUBMISSION_DATE).
+      IF(p.pre_cluster_submission, NULL,
+        IF(p.is_regional, p.recruiter_region, ${displayCodeSql("p.recruiter_cluster")})) AS recruiter_code,
       CASE
+        WHEN p.pre_cluster_submission THEN '${RECRUITER_CODE_SOURCE.PRE_CLUSTER_SUBMISSION}'
+        WHEN p.is_regional AND p.recruiter_region IS NULL THEN 'no log code for Regional row'
+        ELSE p.recruiter_code_source
+      END AS recruiter_code_source,
+      CASE
+        WHEN p.pre_cluster_submission THEN NULL
         WHEN p.national_code IS NOT NULL THEN p.national_code
         WHEN NOT p.is_regional THEN
           ${displayCodeSql("p.client_cluster")}
@@ -1002,6 +1024,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ELSE COALESCE(p.client_log_code, p.client_region_alignment)
       END AS client_code,
       CASE
+        WHEN p.pre_cluster_submission THEN '${CLIENT_CODE_SOURCE.PRE_CLUSTER_SUBMISSION}'
         WHEN p.national_code IS NOT NULL THEN '${CLIENT_CODE_SOURCE.NATIONAL_ALIGNMENT}'
         WHEN NOT p.is_regional THEN p.client_cluster_source
         WHEN p.recruiter_on_spot AND p.spot_client_matched THEN '${CLIENT_CODE_SOURCE.SPOT_PROJECT}'
@@ -1010,6 +1033,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ELSE '${CLIENT_CODE_SOURCE.NO_MATCH}'
       END AS client_code_source,
       CASE
+        WHEN p.pre_cluster_submission THEN NULL
         WHEN p.national_code IS NOT NULL THEN p.national_code
         WHEN p.is_regional THEN '${PROGRAMME.REGIONAL}'
         ELSE p.client_cluster_model_type
@@ -1023,7 +1047,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ELSE '${PROGRAMME.CLUSTER}'
       END AS programme,
       -- WHY_BLANK: one line naming every side that came back blank, so a gap is actionable.
-      NULLIF(
+      IF(p.pre_cluster_submission, '${WHY_BLANK.PRE_CLUSTER_SUBMISSION}', NULLIF(
         ARRAY_TO_STRING(
           ARRAY(
             SELECT w FROM UNNEST([
@@ -1053,7 +1077,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
           '; '
         ),
         ''
-      ) AS why_blank
+      )) AS why_blank
     FROM programmed p`;
 }
 
@@ -1327,6 +1351,7 @@ module.exports = {
   CLUSTER_TRACE_TABLE_ID,
   REGIONAL_PROGRAMME_START_DATE,
   LOG_ERA_START_DATE,
+  CLUSTER_RULES_START_SUBMISSION_DATE,
   PRE_LOG_REFERENCE_DATE,
   SPOT_PROJECT_CODES,
   PROGRAMME,
