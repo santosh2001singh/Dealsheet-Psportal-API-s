@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { runSystemsDealSheetSync, comparable } = require("./systemsDealSheetSync");
+const { runSystemsDealSheetSync, comparable, deliveryPocFor, matchRunRateRow, RUNRATE_BY_ENTITY } = require("./systemsDealSheetSync");
 const { normalizeEntityRules } = require("./systemsEntityRules");
 
 const base = {
@@ -16,7 +16,7 @@ const base = {
  * In-memory stand-ins: a paged CEIPAL report, a BigQuery table that sees its own writes, a Firestore
  * checkpoint, and a clock that can be advanced to exhaust the time budget.
  */
-function deps({ records, latest = [], nextSeq = 1000, pageSize = 100, table, checkpoints, failCheckpointOnce = false, entityRules = null }) {
+function deps({ records, latest = [], nextSeq = 1000, pageSize = 100, table, checkpoints, failCheckpointOnce = false, entityRules = null, runRates = {} }) {
   const written = [];
   const minted = [];
   const stored = table ?? [...latest];
@@ -66,6 +66,11 @@ function deps({ records, latest = [], nextSeq = 1000, pageSize = 100, table, che
       fetchEmployeeDirectoryByEmails: async () => new Map([["rec@cynetsystems.com", { employeeId: "CY100", externalId: "X1" }]]),
       fetchDealRecruiterHierarchyByPlacementId: async () => new Map([["PLC-1", { RM: "WS RM", RM_EMP_NO: "CY200" }]]),
       loadEntityRules: async () => entityRules ?? normalizeEntityRules(null),
+      // Run rate rows by table id (carry-forward lookup), filtered like the real email / code query.
+      fetchRunRateCandidates: async (tableId, { codes, emails, linkColumn }) =>
+        (runRates[tableId] || []).filter(
+          (r) => emails.includes(String(r.CANDIDATE_EMAIL ?? "").trim().toLowerCase()) || codes.includes(String(r[linkColumn] ?? "").trim())
+        ),
     },
   };
 }
@@ -279,4 +284,68 @@ test("dry run neither reads nor writes the checkpoint, and max_pages limits it",
   assert.equal(s.stoppedBy, "maxPages");
   assert.equal(checkpoints.get("systems-all").nextPage, 2, "untouched");
   assert.equal(run.written.length, 0);
+});
+
+test("DELIVERY_POC: VP before AVP / ADD / DD, then CEIPAL Delivery Head before Director, then AM ... recruiter", () => {
+  assert.equal(deliveryPocFor({ VP: "Varun Gupta", ASSOCIATE_DELIVERY_DIRECTOR: "Ershad Mohammad", GROUP_DIRECTOR: "Ershad Mohammad" }), "Varun Gupta");
+  assert.equal(deliveryPocFor({ VP: "NA", GROUP_HEAD: "Varun Gupta", GROUP_DIRECTOR: "Ershad Mohammad", ACCOUNT_MANAGER: "Amy" }), "Varun Gupta");
+  assert.equal(deliveryPocFor({ ASSOCIATE_DELIVERY_DIRECTOR: "Add One", GROUP_HEAD: "Varun Gupta" }), "Add One", "Workspace ADD beats CEIPAL Delivery Head");
+  assert.equal(deliveryPocFor({ GROUP_DIRECTOR: "Ershad Mohammad", ACCOUNT_MANAGER: "Amy" }), "Ershad Mohammad");
+  assert.equal(deliveryPocFor({ ACCOUNT_MANAGER: " ", RM: "Rm One", ASSIGNMENT_RECRUITER: "Rec" }), "Rm One");
+  assert.equal(deliveryPocFor({}), null);
+});
+
+test("insert: DELIVERY_POC from the hierarchy, manual columns filled from the run rate row (fill-if-empty)", async () => {
+  const runRates = {
+    all_CS_data_runrate: [
+      { ID: "r1", CANDIDATE_EMAIL: "A@x.com", SKU_NUMBER: "s1", CANDIDATE_NAME: "A", PRIMARY_SALES_PERSON: "Sales One", PUSHBACK_REASON: "Client delay", COMMENTS: "keep me", BGC_COMPLETED_DATE: { value: "2026-01-02" } },
+      { ID: "r2", CANDIDATE_EMAIL: "a@x.com", SKU_NUMBER: "S2", PRIMARY_SALES_PERSON: "Other contract" },
+    ],
+  };
+  const { d, written } = deps({
+    records: [{ ...base, DeliveryHead: "Varun Gupta", DirectorSrDirector: "Ershad Mohammad", AccountManager: "Amy" }],
+    runRates,
+  });
+  const s = await runSystemsDealSheetSync({ mode: "insert", todayIso: "2026-11-18" }, d);
+  const r = written[0];
+  assert.equal(r.DELIVERY_POC, "Varun Gupta");
+  assert.equal(r.PRIMARY_SALES_PERSON, "Sales One", "SKU + email picks r1, not the other contract");
+  assert.equal(r.PUSHBACK_REASON, "Client delay");
+  assert.equal(r.COMMENTS, "keep me");
+  assert.equal(r.BGC_COMPLETED_DATE, "2026-01-02");
+  assert.equal(s.runRateCarry.matched, 1);
+});
+
+test("Cynet Health run rate: renamed columns, Nexus rows never match, blank SKU matches by email + start", async () => {
+  const health = RUNRATE_BY_ENTITY.HEALTH;
+  const nexus = { ID: "n1", PLACEMENT_ID: 1463269, CANDIDATE_EMAIL: "a@x.com", START_DATE: { value: "2026-01-05" }, ST_DT_PUSHBACK_REASON: "nexus" };
+  const team = { ID: "h1", PLACEMENT_ID: null, DEAL_SHEET_ID: null, CANDIDATE_EMAIL: "a@x.com", SKU_NUMBER: null, START_DATE: { value: "2026-01-05" }, ST_DT_PUSHBACK_REASON: "team" };
+  const row = { PLACEMENT_ID: "PLC-1", CANDIDATE_EMAIL: "a@x.com", SKU_NUMBER: null, START_DATE: "2026-01-05", ENTITY: "HEALTH" };
+  assert.equal(matchRunRateRow(row, [nexus, team], health), team);
+  assert.equal(matchRunRateRow({ ...row, START_DATE: null }, [team], health), null, "no SKU and no start: no match");
+  const linked = { ...team, ID: "h2", CEIPAL_PLACEMENT_ID: "PLC-1", SKU_NUMBER: "OTHER" };
+  assert.equal(matchRunRateRow(row, [team, linked], health), linked, "the row linked to this CEIPAL placement wins");
+  assert.equal(matchRunRateRow({ ...row, PLACEMENT_ID: "PLC-9" }, [linked], health), null, "linked to another placement: never");
+
+  const { d, written } = deps({
+    records: [{ ...base, Client: "LabCorp", SKUNumber: "", ActualStartDate: "01/05/26" }],
+    runRates: { all_CH_data_runrate: [nexus, team] },
+  });
+  await runSystemsDealSheetSync({ mode: "insert", todayIso: "2026-11-18" }, d);
+  assert.equal(written[0].ENTITY, "HEALTH");
+  assert.equal(written[0].PUSHBACK_REASON, "team", "ST_DT_PUSHBACK_REASON -> PUSHBACK_REASON");
+});
+
+test("a value already on the row (carried or hand-edited) is never replaced by the run rate", async () => {
+  const first = deps({ records: [base] });
+  await runSystemsDealSheetSync({ mode: "insert", todayIso: "2026-11-18" }, first.d);
+  const stored = { ...first.written[0], PRIMARY_SALES_PERSON: "Hand edit" };
+  const changed = deps({
+    records: [{ ...base, PayRateSalary: "$32" }],
+    latest: [stored],
+    runRates: { all_CS_data_runrate: [{ CANDIDATE_EMAIL: "a@x.com", SKU_NUMBER: "S1", PRIMARY_SALES_PERSON: "Run rate", SECONDARY_SALES_PERSON: "Second" }] },
+  });
+  await runSystemsDealSheetSync({ mode: "update", todayIso: "2026-11-18" }, changed.d);
+  assert.equal(changed.written[0].PRIMARY_SALES_PERSON, "Hand edit");
+  assert.equal(changed.written[0].SECONDARY_SALES_PERSON, "Second");
 });

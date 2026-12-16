@@ -46,7 +46,7 @@ test("maps the API sample record to the CS_TABLE_RUNRATE columns", () => {
   assert.equal(r.VISA_STATUS, "U.S. Citizen");
   assert.equal(r.VENDOR_NAME, null, '"NA" supplier is null');
   assert.equal(r.ONSITE_GROUP_HEAD, null, '"Test Account" is null');
-  assert.equal(r.DELIVERY_POC, "Avneesh Shukla");
+  assert.equal("DELIVERY_POC" in r, false, "DELIVERY_POC is set by the sync from the final hierarchy");
   assert.equal(r.ENTITY, "SYSTEMS");
   assert.equal("CURRENCY" in r, false);
   assert.equal(r.GP_PERCENTAGE, 27.59);

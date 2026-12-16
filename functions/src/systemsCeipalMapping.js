@@ -463,7 +463,8 @@ function mapCeipalRecordToRow(rec, opts = {}) {
     GROUP_DIRECTOR: personName(rec.DirectorSrDirector),
     ONSITE_MANAGER: personName(rec.OnsiteClientManager),
     ONSITE_GROUP_HEAD: personName(rec.OnsiteClientHead),
-    DELIVERY_POC: personName(rec.DirectorSrDirector) || personName(rec.AccountManager),
+    // DELIVERY_POC is set by the sync from the final hierarchy (systemsDealSheetSync
+    // SYSTEMS_DELIVERY_POC_PRIORITY, 2026-12-16), not from CEIPAL's Director / Account Manager.
     BO_OR_END_REASON: str(rec.EndReason) || str(rec.NotJoinedReason),
     PROFESSION: category,
     PLACEMENT_INDUSTRY: category === "IT" ? "IT" : category === "LI" ? "LI" : category ? "Non-IT" : null,

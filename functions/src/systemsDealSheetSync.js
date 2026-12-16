@@ -33,6 +33,95 @@ const COMPARE_IGNORE = new Set();
 /** CEIPAL hierarchy columns used when the Workspace chain has nothing for that role. */
 const CEIPAL_HIERARCHY_FALLBACK_COLUMNS = ["ACCOUNT_MANAGER", "ASSOCIATE_AM", "RM", "TEAM_LEAD", "ATL"];
 
+/**
+ * DELIVERY_POC (2026-12-16, user): the most senior delivery owner, as on the Health deal sheet
+ * (bigQueryClient DELIVERY_POC_PRIORITY: VP > AVP > ADD > DD > AM > ... > recruiter). When the Google
+ * Workspace chain has no VP / AVP / ADD / DD, CEIPAL's Delivery Head (GROUP_HEAD, VP level) and
+ * Director / Sr Director (GROUP_DIRECTOR, ADD level) come next. Until then the mapping took CEIPAL's
+ * Director, else its Account Manager, so e.g. Ershad Mohammad (ADD) showed where Varun Gupta (VP)
+ * belongs.
+ */
+const SYSTEMS_DELIVERY_POC_PRIORITY = [
+  "VP",
+  "AVP",
+  "ASSOCIATE_DELIVERY_DIRECTOR",
+  "DELIVERY_DIRECTOR",
+  "GROUP_HEAD",
+  "GROUP_DIRECTOR",
+  "ACCOUNT_MANAGER",
+  "SECONDARY_AM",
+  "ASSOCIATE_AM",
+  "RM",
+  "TEAM_LEAD",
+  "ATL",
+  "ASSIGNMENT_RECRUITER",
+];
+
+/**
+ * Manual / ops columns filled-if-empty from the placement's run rate row on every insert and
+ * append (2026-12-16, user), as the Health deal sheet trigger does with
+ * EXTENSION_RUNRATE_MANUAL_COLUMNS. CEIPAL never sends them, so without this the deal sheet never
+ * has them, and Approve would copy the blanks back over the run rate. A value already on the row
+ * (carried forward or hand-edited) is never replaced. Deal sheet names; the Cynet Health run rate
+ * names some differently (HEALTH_RUNRATE_COLUMN_NAMES). A column the run rate lacks is skipped.
+ */
+const RUNRATE_CARRY_COLUMNS = [
+  "PRIMARY_SALES_PERSON",
+  "SECONDARY_SALES_PERSON",
+  "CLIENT_RECRUITER",
+  "SECONDARY_RECRUITER",
+  "SECONDARY_RECRUITER_EMP_NO",
+  "PUSHBACK_REASON",
+  "COMMENTS",
+  "HCL_MANAGER",
+  "PO_RECEIVED",
+  "ONBOARDING",
+  "ONBOARDING_SPECIALIST",
+  "ADDITIONAL_EXPENSE",
+  "FINAL_INVOICE_PENDING",
+  "EEO_CATEGORY",
+  "ONBOARDING_TEAM_DIVERSITY_STATUS",
+  "BGC_CATEGORY1",
+  "BGC__AMOUNT1",
+  "BGC__CATEGORY2",
+  "BGC_AMOUNT2",
+  "BGC_TOTAL_BGV_COST",
+  "BGC_AGENCY_NAME",
+  "BGC_COMPLETED_DATE",
+  "BGC_LINK_SENT_DATETIME",
+  "CONTRACT_SENT_DATETIME",
+  "ONBOARDING_DOCS_COMP_DATE",
+  "ONB_CAND_DOB",
+  "ONBT_I9_RECIEVED",
+  "ONB_E-VERIFY",
+  "ONB_SUPP_DOC1",
+  "ONB_SUPP_DOC1_EXP_DT",
+  "ONB_SUPP_DOC2",
+  "ONB_SUPP_DOC2_EXP_DT",
+];
+
+/** Deal sheet column -> its name in all_CH_data_runrate (same as RR Approve's HEALTH_RENAMED_COLUMNS). */
+const HEALTH_RUNRATE_COLUMN_NAMES = Object.freeze({
+  PUSHBACK_REASON: "ST_DT_PUSHBACK_REASON",
+  ONBOARDING_TEAM_DIVERSITY_STATUS: "DIVERSITY_STATUS",
+  BGC__AMOUNT1: "BGC_AMOUNT1",
+  BGC__CATEGORY2: "BGC_CATEGORY2",
+  ONBT_I9_RECIEVED: "ONB_I9_RECIEVED",
+  "ONB_E-VERIFY": "ONB_E_VERIFY",
+});
+
+/**
+ * The run rate each ENTITY is approved into (RR Approve). The Systems run rates keep the CEIPAL
+ * code in PLACEMENT_ID once approved; Cynet Health keeps it in CEIPAL_PLACEMENT_ID, and its Nexus
+ * rows (PLACEMENT_ID / DEAL_SHEET_ID set) are never a match.
+ */
+const RUNRATE_BY_ENTITY = Object.freeze({
+  SYSTEMS: { tableId: "all_CS_data_runrate", linkColumn: "PLACEMENT_ID", health: false },
+  EGOV: { tableId: "all_egov_runrate", linkColumn: "PLACEMENT_ID", health: false },
+  CANADA: { tableId: "all_systems_canada_runrate", linkColumn: "PLACEMENT_ID", health: false },
+  HEALTH: { tableId: "all_CH_data_runrate", linkColumn: "CEIPAL_PLACEMENT_ID", health: true },
+});
+
 function tableRef(tableId = config.systems.dealSheetTableId) {
   return `\`${config.projectId}.${config.datasetId}.${tableId}\``;
 }
@@ -203,6 +292,7 @@ function defaultDeps() {
     insertAll: bq.insertAll,
     fetchEmployeeDirectoryByEmails: bq.fetchEmployeeDirectoryByEmails,
     fetchDealRecruiterHierarchyByPlacementId: bq.fetchDealRecruiterHierarchyByPlacementId,
+    // fetchRunRateCandidates: unset -> fetchRunRateCandidates() over queryObjects.
     loadEntityRules: () => require("./systemsEntityRules").loadEntityRules(),
   };
 }
@@ -220,6 +310,134 @@ async function fetchLatestRowsForCodes(codes, deps) {
     ) WHERE _rn = 1`);
   for (const r of rows) out.set(String(r.PLACEMENT_ID).trim(), r);
   return out;
+}
+
+const isBlankCell = (v) => {
+  const p = plainValue(v);
+  return p == null || String(p).trim() === "" || ["NA", "N/A", "NULL"].includes(String(p).trim().toUpperCase());
+};
+
+/** DELIVERY_POC from the row's final hierarchy (SYSTEMS_DELIVERY_POC_PRIORITY); null when all blank. */
+function deliveryPocFor(row) {
+  for (const col of SYSTEMS_DELIVERY_POC_PRIORITY) {
+    if (!isBlankCell(row[col])) return String(plainValue(row[col])).trim();
+  }
+  return null;
+}
+
+function applyDeliveryPoc(rows) {
+  let changed = 0;
+  for (const row of rows) {
+    const poc = deliveryPocFor(row);
+    if (comparable(poc) !== comparable(row.DELIVERY_POC)) changed++;
+    row.DELIVERY_POC = poc;
+  }
+  return changed;
+}
+
+const lowerTrim = (v) => String(plainValue(v) ?? "").trim().toLowerCase();
+const upperTrim = (v) => String(plainValue(v) ?? "").trim().toUpperCase();
+const dateKey = (v) => {
+  const m = String(plainValue(v) ?? "").match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : null;
+};
+
+/**
+ * The run rate row of one deal sheet row, among `candidates` (rows of its entity's run rate with
+ * the same email or the same CEIPAL code), the way RR Approve matches: the row linked to this
+ * CEIPAL code; else SKU + email (blank SKU: email + START_DATE) among rows not linked to another
+ * placement, narrowed by name. Anything but exactly one row is no match.
+ */
+function matchRunRateRow(row, candidates, target) {
+  const code = String(row.PLACEMENT_ID ?? "").trim();
+  const linkOf = (r) => String(plainValue(r[target.linkColumn]) ?? "").trim();
+  const usable = target.health
+    ? candidates.filter((r) => isBlankCell(r.PLACEMENT_ID) && isBlankCell(r.DEAL_SHEET_ID))
+    : candidates;
+  const linked = usable.filter((r) => code && linkOf(r) === code);
+  if (linked.length) return linked.length === 1 ? linked[0] : null;
+  const email = lowerTrim(row.CANDIDATE_EMAIL);
+  if (!email) return null;
+  const sku = isBlankCell(row.SKU_NUMBER) ? null : upperTrim(row.SKU_NUMBER);
+  const start = dateKey(row.START_DATE);
+  if (!sku && !start) return null;
+  let hits = usable.filter(
+    (r) =>
+      !linkOf(r) &&
+      lowerTrim(r.CANDIDATE_EMAIL) === email &&
+      (sku ? upperTrim(r.SKU_NUMBER) === sku : dateKey(r.START_DATE) === start)
+  );
+  if (hits.length > 1) {
+    const name = lowerTrim(row.CANDIDATE_NAME).replace(/\s+/g, " ");
+    const byName = hits.filter((r) => lowerTrim(r.CANDIDATE_NAME).replace(/\s+/g, " ") === name);
+    if (byName.length) hits = byName;
+  }
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function sqlString(v) {
+  return `'${String(v).replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+}
+
+/** Rows of `tableId` with one of `emails` or linked to one of `codes` (one page's worth). */
+async function fetchRunRateCandidates(tableId, { codes, emails, linkColumn }, d) {
+  const conds = [];
+  if (emails.length) conds.push(`LOWER(TRIM(CAST(CANDIDATE_EMAIL AS STRING))) IN (${emails.map(sqlString).join(", ")})`);
+  if (codes.length) conds.push(`TRIM(CAST(${linkColumn} AS STRING)) IN (${codes.map(sqlString).join(", ")})`);
+  if (!conds.length) return [];
+  return d.queryObjects(`SELECT * FROM ${tableRef(tableId)} WHERE ${conds.join(" OR ")}`);
+}
+
+/**
+ * Fill RUNRATE_CARRY_COLUMNS on `rows` from each row's run rate row (fill-if-empty). Read only;
+ * a failed lookup for one run rate is logged and skipped, never failing the page.
+ */
+async function applyRunRateCarryForward(rows, d) {
+  const stats = { matched: 0, cells: 0, lookupErrors: 0 };
+  const byEntity = new Map();
+  for (const row of rows) {
+    const target = RUNRATE_BY_ENTITY[upperTrim(row.ENTITY)];
+    if (!target) continue;
+    if (!byEntity.has(target)) byEntity.set(target, []);
+    byEntity.get(target).push(row);
+  }
+  for (const [target, group] of byEntity) {
+    const emails = [...new Set(group.map((r) => lowerTrim(r.CANDIDATE_EMAIL)).filter(Boolean))];
+    const codes = [...new Set(group.map((r) => String(r.PLACEMENT_ID ?? "").trim()).filter(Boolean))];
+    let candidates;
+    try {
+      const fetch = d.fetchRunRateCandidates ?? ((t, o) => fetchRunRateCandidates(t, o, d));
+      candidates = await fetch(target.tableId, { codes, emails, linkColumn: target.linkColumn });
+    } catch (err) {
+      stats.lookupErrors++;
+      logError(`[systems sync] run rate carry-forward lookup failed for ${target.tableId}: ${String(err?.message || err).slice(0, 200)}`);
+      continue;
+    }
+    const byEmail = new Map();
+    for (const r of candidates || []) {
+      for (const k of [lowerTrim(r.CANDIDATE_EMAIL), `#${String(plainValue(r[target.linkColumn]) ?? "").trim()}`]) {
+        if (!k || k === "#") continue;
+        if (!byEmail.has(k)) byEmail.set(k, new Set());
+        byEmail.get(k).add(r);
+      }
+    }
+    for (const row of group) {
+      const pool = new Set([
+        ...(byEmail.get(lowerTrim(row.CANDIDATE_EMAIL)) || []),
+        ...(byEmail.get(`#${String(row.PLACEMENT_ID ?? "").trim()}`) || []),
+      ]);
+      const hit = matchRunRateRow(row, [...pool], target);
+      if (!hit) continue;
+      stats.matched++;
+      for (const col of RUNRATE_CARRY_COLUMNS) {
+        const source = target.health ? HEALTH_RUNRATE_COLUMN_NAMES[col] || col : col;
+        if (!(source in hit) || !isBlankCell(row[col]) || isBlankCell(hit[source])) continue;
+        row[col] = plainValue(hit[source]);
+        stats.cells++;
+      }
+    }
+  }
+  return stats;
 }
 
 function addInto(target, source) {
@@ -297,6 +515,8 @@ async function processRecords(records, ctx, d) {
   if (rows.length === 0) return { stats, sample: [] };
 
   stats.hierarchy = await applyRecruiterHierarchy(rows, d);
+  stats.runRateCarry = await applyRunRateCarryForward(rows, d);
+  stats.deliveryPocChanged = applyDeliveryPoc(rows);
   // Dry runs report how many ids a real run would mint but never touch the counter.
   stats.contractIdsNeeded = rows.filter((r) => r.CONTRACT_ID == null || String(r.CONTRACT_ID).trim() === "").length;
 
@@ -445,5 +665,12 @@ module.exports = {
   diffCeipalColumns,
   comparable,
   applyRecruiterHierarchy,
+  applyRunRateCarryForward,
+  applyDeliveryPoc,
+  deliveryPocFor,
+  matchRunRateRow,
   HIERARCHY_FIELDS,
+  RUNRATE_CARRY_COLUMNS,
+  RUNRATE_BY_ENTITY,
+  SYSTEMS_DELIVERY_POC_PRIORITY,
 };
