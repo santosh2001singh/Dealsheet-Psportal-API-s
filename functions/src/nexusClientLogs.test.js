@@ -11,6 +11,7 @@ const {
   mapNexusOfferingRow,
   mapNexusUser,
   buildFinalizeSql,
+  fetchMany,
   runNexusClientLogsSync,
 } = require("./nexusClientLogsService");
 
@@ -144,4 +145,47 @@ test("script variables never share a name with a table column (BigQuery names ar
   const declared = [...sql.matchAll(/DECLARE\s+(\w+)/g)].map((m) => m[1].toUpperCase());
   assert.ok(declared.length > 0);
   for (const name of declared) assert.ok(!columns.has(name), `variable ${name} shadows a column`);
+});
+
+test("a throttled URL is retried on its own; the rest of its wave is not fetched again", async () => {
+  const calls = [];
+  const retried = [];
+  const out = await fetchMany(["u1", "u2", "u3"], {
+    getNexusAccessToken: async () => "t",
+    nexusGetJson: async (url) => {
+      calls.push(url);
+      if (url === "u2") throw new Error("HTTP 403 <!doctype html>");
+      return { url };
+    },
+    nexusGetJsonWithRetry: async (url) => {
+      retried.push(url);
+      return { url, retried: true };
+    },
+  });
+  assert.deepEqual(calls, ["u1", "u2", "u3"]);
+  assert.deepEqual(retried, ["u2"]);
+  assert.deepEqual(out.map((r) => r.ok), [true, true, true]);
+  assert.equal(out[1].json.retried, true);
+});
+
+test("a URL that fails its retries too comes back as a failure, not a throw", async () => {
+  const out = await fetchMany(["u1", "u2"], {
+    getNexusAccessToken: async () => "t",
+    nexusGetJson: async (url) => {
+      if (url === "u1") throw new Error("403");
+      return {};
+    },
+    nexusGetJsonWithRetry: async () => {
+      throw new Error("still 403");
+    },
+  });
+  assert.equal(out[0].ok, false);
+  assert.match(String(out[0].error.message), /still 403/);
+  assert.equal(out[1].ok, true);
+});
+
+test("finalize: a recovered client leaves the excluded list", () => {
+  const sql = buildFinalizeSql("2026-12-17", new Map(), "2026-12-17T15:00:00.000Z");
+  const excludes = sql.match(/ROW_KIND = 'FAILED'[\s\S]{0,200}?EXCEPT DISTINCT[\s\S]{0,200}?ROW_KIND = 'RECOVERED'/g) || [];
+  assert.equal(excludes.length, 2);
 });

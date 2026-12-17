@@ -27,7 +27,11 @@
  *
  *   CLIENTS    fetch every client page -> staging (ROW_KIND=CLIENT)
  *   OFFERINGS  walk client ids in order, fetch their offerings -> staging (ROW_KIND=OFFERING); a
- *              client whose call failed is parked as ROW_KIND=FAILED and left untouched by the diff
+ *              client whose call failed is parked as ROW_KIND=FAILED
+ *   RETRY      one slow pass over those failed clients (Nexus's edge answers bursts with HTML 403s,
+ *              ~0.7% of clients on the first live run, 2026-12-17); a client that now succeeds gets
+ *              its OFFERING rows plus a ROW_KIND=RECOVERED marker. Still-failed clients are left
+ *              untouched by the diff — never REMOVED or UPDATED on a bad read.
  *   FINALIZE   resolve rep names/emails, then one SQL script diffs staging against the history table
  *   DONE       nothing left for this date
  *
@@ -40,8 +44,8 @@ const { logLine, logError } = require("./logger");
 const {
   buildUrl,
   getNexusAccessToken,
+  nexusGetJson,
   nexusGetJsonWithRetry,
-  nexusFetchAllJson,
   isNotFoundNexusError,
   sleep,
 } = require("./nexusClient");
@@ -62,11 +66,12 @@ const CLIENT_STATUS_LABELS = Object.freeze({
 const PHASE = Object.freeze({
   CLIENTS: "CLIENTS",
   OFFERINGS: "OFFERINGS",
+  RETRY: "RETRY",
   FINALIZE: "FINALIZE",
   DONE: "DONE",
 });
 
-const ROW_KIND = Object.freeze({ CLIENT: "CLIENT", OFFERING: "OFFERING", FAILED: "FAILED" });
+const ROW_KIND = Object.freeze({ CLIENT: "CLIENT", OFFERING: "OFFERING", FAILED: "FAILED", RECOVERED: "RECOVERED" });
 
 /** Columns that come from the client record (same names + logic as the deal sheet). */
 const CLIENT_COLUMNS = Object.freeze([
@@ -161,8 +166,11 @@ function settings() {
     stagingTableId: s.stagingTableId || "nexus_client_logs_staging",
     checkpointKey: s.checkpointKey || "nexus-client-logs",
     clientsPerPage: s.clientsPerPage || 1000,
-    concurrency: s.concurrency || 20,
-    batchDelayMs: s.batchDelayMs ?? 150,
+    concurrency: s.concurrency || 15,
+    batchDelayMs: s.batchDelayMs ?? 200,
+    retryMaxAttempts: s.retryMaxAttempts || 5,
+    retryGapMs: s.retryGapMs ?? 1000,
+    retryLoadEvery: s.retryLoadEvery || 50,
     clientsPerChunk: s.clientsPerChunk || 400,
     finalizeReserveMs: s.finalizeReserveMs || 6 * 60 * 1000,
     missingVerifyCap: s.missingVerifyCap || 300,
@@ -305,28 +313,35 @@ function stagingRow(runDate, kind, loadedAt, fields) {
 /**
  * GET many URLs at a bounded concurrency. Never throws for a single URL: each result is
  * { ok: true, json } or { ok: false, error }, so one bad client cannot sink a whole chunk.
+ *
+ * Each URL in a wave is its own request, so a throttled one does not drag the rest down: only the
+ * URLs that failed are retried (with backoff), one at a time. The first version reused
+ * nexusFetchAllJson, which throws on the first failure without saying which URLs succeeded, so a
+ * single edge 403 re-fetched all 20 URLs of its wave sequentially — twice the load on an endpoint
+ * that was already throttling, and the run slowed from ~32s to ~60s per 400 clients.
  */
 async function fetchMany(urls, deps = {}) {
   const { concurrency, batchDelayMs } = settings();
   const getToken = deps.getNexusAccessToken || getNexusAccessToken;
-  const fetchAll = deps.nexusFetchAllJson || nexusFetchAllJson;
-  const getOne = deps.nexusGetJsonWithRetry || nexusGetJsonWithRetry;
+  const getOnce = deps.nexusGetJson || nexusGetJson;
+  const getWithRetry = deps.nexusGetJsonWithRetry || nexusGetJsonWithRetry;
   const out = new Array(urls.length);
   for (let i = 0; i < urls.length; i += concurrency) {
     if (i > 0 && batchDelayMs > 0) await sleep(batchDelayMs);
     const slice = urls.slice(i, i + concurrency);
     const token = await getToken();
-    try {
-      const results = await fetchAll(slice, token);
-      results.forEach((json, j) => { out[i + j] = { ok: true, json }; });
-    } catch (_waveError) {
-      // One URL in the wave failed (the wave throws on the first). Redo each on its own, with retries.
-      for (let j = 0; j < slice.length; j++) {
-        try {
-          out[i + j] = { ok: true, json: await getOne(slice[j], await getToken()) };
-        } catch (error) {
-          out[i + j] = { ok: false, error };
-        }
+    const settled = await Promise.all(
+      slice.map((url) => getOnce(url, token).then((json) => ({ ok: true, json }), (error) => ({ ok: false, error })))
+    );
+    for (let j = 0; j < slice.length; j++) {
+      if (settled[j].ok) {
+        out[i + j] = settled[j];
+        continue;
+      }
+      try {
+        out[i + j] = { ok: true, json: await getWithRetry(slice[j], await getToken()) };
+      } catch (error) {
+        out[i + j] = { ok: false, error };
       }
     }
   }
@@ -477,6 +492,73 @@ async function runOfferingsPhase(runDate, cursor, deadlineMs, deps = {}) {
   return { cursor: lastId, complete: true, clientsDone: done, offeringRows, failedClients };
 }
 
+/**
+ * RETRY: one slow pass over the clients whose offerings call failed in OFFERINGS, ascending from
+ * `cursor`. A client recovered here gets its OFFERING rows plus a RECOVERED marker, which lifts
+ * its FAILED row out of the diff's exclusion list. Clients that fail again stay excluded.
+ *
+ * "Failed in OFFERINGS" = a FAILED row for a client that has a CLIENT row. FAILED rows from the
+ * CLIENTS phase belong to clients missing from the list whose detail check failed; they have no
+ * CLIENT row and nothing to retry here.
+ */
+async function runRetryPhase(runDate, cursor, deadlineMs, deps = {}) {
+  const s = settings();
+  const base = config.nexus.baseUrl;
+  const now = deps.now || Date.now;
+  const getToken = deps.getNexusAccessToken || getNexusAccessToken;
+  const getWithRetry = deps.nexusGetJsonWithRetry || nexusGetJsonWithRetry;
+  const staging = fqn(s.datasetId, s.stagingTableId);
+  const ids = (await query(
+    `SELECT DISTINCT CLIENT_ID FROM ${staging}
+     WHERE RUN_DATE = DATE '${runDate}' AND ROW_KIND = '${ROW_KIND.FAILED}' AND CLIENT_ID > ${Number(cursor) || 0}
+       AND CLIENT_ID IN (SELECT CLIENT_ID FROM ${staging} WHERE RUN_DATE = DATE '${runDate}' AND ROW_KIND = '${ROW_KIND.CLIENT}')
+       AND CLIENT_ID NOT IN (SELECT CLIENT_ID FROM ${staging} WHERE RUN_DATE = DATE '${runDate}' AND ROW_KIND = '${ROW_KIND.RECOVERED}')
+     ORDER BY CLIENT_ID`,
+    deps
+  )).map((r) => Number(r.CLIENT_ID));
+  logLine(`${LOG_PREFIX} RETRY: failed clients to retry=${ids.length}`);
+
+  let recovered = 0;
+  let stillFailed = 0;
+  let lastId = Number(cursor) || 0;
+  let pending = [];
+  const flush = async () => {
+    if (!pending.length) return;
+    await loadRows(pending, s.stagingTableId, deps);
+    pending = [];
+    if (deps.onChunk) await deps.onChunk(lastId);
+  };
+
+  for (const clientId of ids) {
+    if (now() >= deadlineMs) {
+      await flush();
+      logLine(`${LOG_PREFIX} RETRY: time budget reached; resume after client ${lastId}`);
+      return { cursor: lastId, complete: false, recovered, stillFailed };
+    }
+    if (s.retryGapMs > 0) await sleep(s.retryGapMs);
+    const url = buildUrl(`${base}/api/client-offerings/`, { client_id: clientId, per_page: 100 });
+    const loadedAt = new Date().toISOString();
+    try {
+      const first = await getWithRetry(url, await getToken(), s.retryMaxAttempts);
+      const items = await fetchRemainingOfferingPages(first, deps);
+      for (const o of items) {
+        const mapped = mapNexusOfferingRow(o);
+        if (mapped.OFFERING_ROW_ID == null) continue;
+        pending.push(stagingRow(runDate, ROW_KIND.OFFERING, loadedAt, { CLIENT_ID: clientId, ...mapped }));
+      }
+      pending.push(stagingRow(runDate, ROW_KIND.RECOVERED, loadedAt, { CLIENT_ID: clientId }));
+      recovered++;
+    } catch (_e) {
+      stillFailed++;
+    }
+    lastId = clientId;
+    if (pending.length >= s.retryLoadEvery) await flush();
+  }
+  await flush();
+  logLine(`${LOG_PREFIX} RETRY: done recovered=${recovered} stillFailed=${stillFailed}`);
+  return { cursor: lastId, complete: true, recovered, stillFailed };
+}
+
 /** Rep ids in today's staging -> { id: { name, email } } from /api/users/{id}/. */
 async function resolveRepUsers(runDate, deps = {}) {
   const s = settings();
@@ -569,6 +651,8 @@ WITH st AS (
 ),
 failed AS (
   SELECT DISTINCT CLIENT_ID FROM st WHERE ROW_KIND = '${ROW_KIND.FAILED}'
+  EXCEPT DISTINCT
+  SELECT DISTINCT CLIENT_ID FROM st WHERE ROW_KIND = '${ROW_KIND.RECOVERED}'
 ),
 clients AS (
   SELECT * FROM st WHERE ROW_KIND = '${ROW_KIND.CLIENT}'
@@ -594,7 +678,10 @@ WHERE cl.CLIENT_ID NOT IN (SELECT CLIENT_ID FROM failed);
 
 CREATE TEMP TABLE failed_clients AS
 SELECT DISTINCT CLIENT_ID FROM ${stagingTable}
-WHERE RUN_DATE = v_run_date AND ROW_KIND = '${ROW_KIND.FAILED}';
+WHERE RUN_DATE = v_run_date AND ROW_KIND = '${ROW_KIND.FAILED}'
+EXCEPT DISTINCT
+SELECT DISTINCT CLIENT_ID FROM ${stagingTable}
+WHERE RUN_DATE = v_run_date AND ROW_KIND = '${ROW_KIND.RECOVERED}';
 
 CREATE TEMP TABLE cur AS
 SELECT * FROM ${logTable} WHERE IS_CURRENT;
@@ -742,9 +829,29 @@ async function runNexusClientLogsSync(opts = {}, deps = {}) {
     state = await writeCheckpoint({
       ...checkpointState,
       cursor: offerings.cursor,
-      phase: offerings.complete ? PHASE.FINALIZE : PHASE.OFFERINGS,
+      phase: offerings.complete ? PHASE.RETRY : PHASE.OFFERINGS,
+      retryCursor: 0,
     }, deps);
     if (!offerings.complete) {
+      return { ...result, phase: state.phase, finished: false };
+    }
+  }
+
+  if (state.phase === PHASE.RETRY) {
+    let checkpointState = state;
+    const retry = await runRetryPhase(runDate, state.retryCursor || 0, deadlineMs - s.finalizeReserveMs, {
+      ...deps,
+      onChunk: async (lastId) => {
+        checkpointState = await writeCheckpoint({ ...checkpointState, retryCursor: lastId }, deps);
+      },
+    });
+    result.retry = retry;
+    state = await writeCheckpoint({
+      ...checkpointState,
+      retryCursor: retry.cursor,
+      phase: retry.complete ? PHASE.FINALIZE : PHASE.RETRY,
+    }, deps);
+    if (!retry.complete) {
       return { ...result, phase: state.phase, finished: false };
     }
   }
@@ -776,5 +883,6 @@ module.exports = {
   mapNexusOfferingRow,
   mapNexusUser,
   buildFinalizeSql,
+  fetchMany,
   runNexusClientLogsSync,
 };
