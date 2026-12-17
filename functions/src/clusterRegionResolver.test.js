@@ -7,6 +7,7 @@ const {
   REGIONAL_PROGRAMME_START_DATE,
   CLUSTER_RULES_START_DATE,
   PRE_CLUSTER_REFERENCE_DATE,
+  PRE_CLUSTER_RECRUITER_DATE,
   PROGRAMME,
   CLIENT_CODE_SOURCE,
   RECRUITER_CODE_SOURCE,
@@ -107,15 +108,18 @@ test("an unresolvable date falls back to cluster rules rather than claiming Regi
 
 // resolveAlignmentAsOfDate: deals split on the start date at the cutover, extensions past it read
 // the submission, and a Government client always reads the submission.
-test("a start or submission before 2025-01-01 reads September 2025 on both sides", () => {
+test("a start or submission before 2025-01-01 reads October 2025 (recruiter) and September 2025 (client)", () => {
   assert.equal(CLUSTER_RULES_START_DATE, "2025-01-01");
   assert.equal(PRE_CLUSTER_REFERENCE_DATE, "2025-09-30");
+  assert.equal(PRE_CLUSTER_RECRUITER_DATE, "2025-10-31");
   const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
   // the flag: submission OR original start (INITIAL_START_DATE, else START_DATE) before 2025
   assert.match(sql, /IFNULL\(DATE\(SUBMISSION_DATE\) < DATE '2025-01-01', FALSE\)\s+OR IFNULL\(COALESCE\(INITIAL_START_DATE, START_DATE\) < DATE '2025-01-01', FALSE\)\s+AS pre_cluster/);
   // both lookups are pinned to the reference date, ahead of every other date rule
   assert.match(sql, /IF\(b\.pre_cluster, DATE '2025-09-30', COALESCE\(b\.sub, IF\(b\.is_ext, b\.ext, NULL\), b\.st\)\) AS client_lookup_date/);
-  assert.match(sql, /resolveAlignmentAsOfDate\s+CASE\s+WHEN b\.pre_cluster THEN DATE '2025-09-30'/);
+  assert.match(sql, /resolveAlignmentAsOfDate\s+CASE\s+WHEN b\.pre_cluster THEN DATE '2025-10-31'/);
+  // the client log reads September 2025 too
+  assert.match(sql, /IF\(pre_cluster, DATE '2025-09-30', IF\(is_ext/);
   // never Regional, never health_system_cluster, never the Regional-era national rows
   assert.match(sql, /AND NOT x\.pre_cluster\s+AND NOT x\.client_gov/);
   assert.match(sql, /AND NOT b\.pre_cluster\n/);
@@ -124,7 +128,7 @@ test("a start or submission before 2025-01-01 reads September 2025 on both sides
   assert.ok(!/pre_cluster_submission/.test(sql));
   assert.match(sql, /IF\(p\.is_regional, p\.recruiter_region, IF\(/);
   assert.ok(sql.includes(RECRUITER_CODE_SOURCE.PRE_LOG_REFERENCE));
-  assert.ok(RECRUITER_CODE_SOURCE.PRE_LOG_REFERENCE.includes("2025-09-30"));
+  assert.ok(RECRUITER_CODE_SOURCE.PRE_LOG_REFERENCE.includes("2025-10-31"));
 });
 
 test("the recruiter as-of date follows the report's cutover splits", () => {
@@ -146,17 +150,34 @@ test("an extension of a contract started after the cutover stays Regional on its
   assert.match(sql, /WHEN b\.is_ext AND b\.ost >= DATE '2026-06-01' THEN b\.ost/);
 });
 
+// User rule 2026-12-17: an Allied placement whose client matched nothing takes its state's APC
+// region row, whatever the recruiter; a matched client keeps its code; Therapy never matches.
+test("an unmatched Allied placement falls back to its state's APC region row", () => {
+  const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
+  const pool = sql.slice(sql.indexOf("allied_state_pool AS ("), sql.indexOf("allied_state_pick AS ("));
+  assert.match(pool, /JOIN ncm_rows n ON n\.is_apc AND n\.is_region_row/);
+  assert.match(pool, /AND b\.is_allied/);
+  assert.match(pool, /AND b\.client_up != 'THERAPY'/);
+  assert.match(pool, /AND b\.client_lookup_date < DATE '2026-06-01'/);
+  assert.ok(!/recruiter_cluster/.test(pool), "any recruiter, not only APC");
+  // the fallback comes after every client match
+  assert.match(sql, /WHEN cb\.code IS NOT NULL THEN cb\.code\s+-- Allied placement whose client matched nothing: the APC region row for its state\.\s+ELSE asp\.code/);
+  assert.match(sql, /WHEN hp\.DEAL_SHEET_ID IS NOT NULL OR cb\.code IS NOT NULL THEN cb\.ctype\s+ELSE asp\.ctype/);
+  assert.ok(sql.includes(CLIENT_CODE_SOURCE.ALLIED_STATE));
+  assert.match(sql, /UPPER\(TRIM\(h\.Client_Name\)\) != 'THERAPY'/, "health_system_cluster skips Therapy");
+});
+
 test("the client cluster is looked up as of submission, then extension date, then start", () => {
   const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
   assert.match(sql, /COALESCE\(b\.sub, IF\(b\.is_ext, b\.ext, NULL\), b\.st\)\) AS client_lookup_date/);
 });
 
-// A blank NEW_CLUSTER is a removal, pre-2025 work reads 2025-09-30, and OLD_CLUSTER is never used.
+// A blank NEW_CLUSTER is a removal, pre-2025 work reads 2025-10-31, and OLD_CLUSTER is never used.
 test("the recruiter log keeps removals, uses the pre-log reference and never OLD_CLUSTER", () => {
   const sql = buildClusterRegionResolvedSql("cynet_health_deal_sheet", SQL_OPTS);
   assert.match(sql, /TRIM\(IFNULL\(NEW_CLUSTER, ''\)\) AS new_code/);
   assert.ok(!/OLD_CLUSTER/.test(sql.replace(/client_logs_new/g, "")), "OLD_CLUSTER is not read");
-  assert.match(sql, /l\.eff <= DATE '2025-09-30'/);
+  assert.match(sql, /r\.as_of_date < DATE '2025-01-01' AND l\.eff <= DATE '2025-10-31'/);
   assert.ok(sql.includes(RECRUITER_CODE_SOURCE.REMOVED));
   assert.ok(sql.includes(RECRUITER_CODE_SOURCE.BEFORE_LOG));
   assert.ok(sql.includes("Cluster_Data.rec_cluster`"), "rec_cluster answers for a recruiter absent from the log");

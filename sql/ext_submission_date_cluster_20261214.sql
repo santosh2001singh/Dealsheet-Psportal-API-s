@@ -378,3 +378,110 @@ SET RECRUITER_CLUSTER_REGION = IF(TRIM(IFNULL(t.RECRUITER_CLUSTER_REGION, '')) =
     RECRUITER_TARGET = p.NEW_RECRUITER_TARGET
 FROM `cynetdatabase.rr_project_data.tmp_20261215_pre2025_plan` p
 WHERE p.SRC = 'rr' AND NOT p.HELD AND t.ID = p.ID;
+
+
+-- =====================================================================================
+-- Part 7 (2026-12-17): user rules
+--   * pre-2025 (start or submission < 2025-01-01): recruiter = log as of 2025-10-31 (was 2025-09-30); client stays Sept 2025.
+--   * Allied OFFERING whose client matched nothing (cluster era): client = new_cluster_model APC region row for the state,
+--     type Allied Cluster. Non-Allied no-match stays blank. Client "Therapy" never matches.
+-- Result: ds 234 Allied rows filled; rr 298 Allied + 2 recruiter (LOC-7 -> LOC-2). Backups bkp_20261217_cluster_rules_*.
+-- Resolver SQL: buildClusterRegionResolvedSql("tmp_20261217_src") from functions/src/clusterRegionResolver.js.
+-- =====================================================================================
+-- 2026-12-17: rows the new rules can change.
+--  A: pre-2025 rows filled with the Sept-2025 recruiter on 2026-12-15 (pre2025 plan, not held) + the email rows -> October 2025.
+--  B: Allied rows with a blank CLIENT_CLUSTER_REGION -> APC region row for the state (resolver keeps it to the cluster era).
+CREATE OR REPLACE TABLE `cynetdatabase.rr_project_data.tmp_20261217_src` AS
+WITH a_ids AS (
+  SELECT SRC, ID FROM `cynetdatabase.rr_project_data.tmp_20261215_pre2025_plan` WHERE NOT HELD
+  UNION DISTINCT
+  SELECT 'rr', ROW_ID FROM `cynetdatabase.rr_project_data.tmp_20261215_rcr_email_src`
+),
+cols AS (
+  SELECT 'ds' AS t, d.ID, d.PLACEMENT_ID, d.CONTRACT_ID, d.RECRUITER_CLUSTER_REGION, d.CLIENT_CLUSTER_REGION, d.CLUSTER_TYPE,
+    d.ASSIGNMENT_RECRUITER_EMAIL, d.PARENT_CLIENT_NAME, d.NEXUS_PARENT_CLIENT_ID, d.MSP_NAME, d.CLIENT_STATE, d.OFFERING,
+    d.DEAL_TYPE, d.SUBMISSION_DATE, d.START_DATE, d.EXTENSION_START_DATE, d.INITIAL_START_DATE, d.EXTENSION_DATE, d.LAST_UPDATED, d.EDIT_DATE
+  FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d
+  UNION ALL
+  SELECT 'rr', d.ID, d.PLACEMENT_ID, d.CONTRACT_ID, d.RECRUITER_CLUSTER_REGION, d.CLIENT_CLUSTER_REGION, d.CLUSTER_TYPE,
+    d.ASSIGNMENT_RECRUITER_EMAIL, d.PARENT_CLIENT_NAME, d.NEXUS_PARENT_CLIENT_ID, d.MSP_NAME, d.CLIENT_STATE, d.OFFERING,
+    d.DEAL_TYPE, d.SUBMISSION_DATE, d.START_DATE, d.EXTENSION_START_DATE, d.INITIAL_START_DATE, d.EXTENSION_DATE, d.LAST_UPDATED, d.EDIT_DATE
+  FROM `cynetdatabase.rr_project_data.all_CH_data_runrate` d
+)
+SELECT
+  CONCAT(c.t, ':', c.ID) AS DEAL_SHEET_ID, c.t AS SRC, c.ID AS ROW_ID, c.PLACEMENT_ID, c.CONTRACT_ID,
+  a.ID IS NOT NULL AS IN_A,
+  STRPOS(UPPER(IFNULL(c.OFFERING, '')), 'ALLIED') > 0 AND TRIM(IFNULL(c.CLIENT_CLUSTER_REGION, '')) = '' AS IN_B,
+  c.RECRUITER_CLUSTER_REGION, c.CLIENT_CLUSTER_REGION, c.CLUSTER_TYPE,
+  c.ASSIGNMENT_RECRUITER_EMAIL, c.PARENT_CLIENT_NAME, c.NEXUS_PARENT_CLIENT_ID, c.MSP_NAME, c.CLIENT_STATE, c.OFFERING,
+  IF(c.PLACEMENT_ID IS NULL AND c.EXTENSION_START_DATE IS NOT NULL, 'EXTENSION', c.DEAL_TYPE) AS DEAL_TYPE,
+  c.SUBMISSION_DATE,
+  COALESCE(c.EXTENSION_START_DATE, c.START_DATE) AS START_DATE,
+  IF(c.PLACEMENT_ID IS NULL, c.START_DATE, c.INITIAL_START_DATE) AS INITIAL_START_DATE,
+  c.EXTENSION_DATE, c.LAST_UPDATED, c.EDIT_DATE
+FROM cols c
+LEFT JOIN a_ids a ON a.SRC = c.t AND a.ID = c.ID
+WHERE a.ID IS NOT NULL
+   OR (STRPOS(UPPER(IFNULL(c.OFFERING, '')), 'ALLIED') > 0 AND TRIM(IFNULL(c.CLIENT_CLUSTER_REGION, '')) = '');
+SELECT SRC, COUNTIF(IN_A) a, COUNTIF(IN_B) b, COUNTIF(IN_A AND IN_B) both_, COUNT(*) n FROM `cynetdatabase.rr_project_data.tmp_20261217_src` GROUP BY 1;
+
+-- (resolve) CREATE OR REPLACE TABLE tmp_20261217_resolved AS <buildClusterRegionResolvedSql("tmp_20261217_src")>;
+
+CREATE OR REPLACE TABLE `cynetdatabase.rr_project_data.tmp_20261217_plan` AS
+WITH sept AS (
+  SELECT CONCAT(SRC, ':', ID) k, NEW_RECRUITER_CLUSTER_REGION v FROM `cynetdatabase.rr_project_data.tmp_20261215_pre2025_plan` WHERE NOT HELD
+  UNION ALL
+  SELECT DEAL_SHEET_ID, recruiter_code FROM `cynetdatabase.rr_project_data.tmp_20261215_rcr_email_resolved`
+)
+SELECT
+  s.SRC, s.ROW_ID AS ID, s.PLACEMENT_ID, s.CONTRACT_ID, s.PARENT_CLIENT_NAME, s.CLIENT_STATE, s.OFFERING,
+  DATE(s.SUBMISSION_DATE) SUB, s.INITIAL_START_DATE, s.IN_A, s.IN_B,
+  s.RECRUITER_CLUSTER_REGION AS CUR_RCR, sp.v AS SEPT_RCR, r.recruiter_code AS OCT_RCR, r.recruiter_code_source,
+  s.CLIENT_CLUSTER_REGION AS CUR_CCR, s.CLUSTER_TYPE AS CUR_CT,
+  r.client_code, r.client_cluster_type, r.client_code_source, r.programme,
+  -- A: recruiter moves Sept -> Oct where the row still holds what 2026-12-15 wrote
+  s.IN_A AND r.recruiter_code IS NOT NULL
+    AND TRIM(IFNULL(s.RECRUITER_CLUSTER_REGION, '')) = TRIM(IFNULL(sp.v, ''))
+    AND TRIM(IFNULL(s.RECRUITER_CLUSTER_REGION, '')) != r.recruiter_code AS DO_RCR,
+  -- B: Allied state fallback on a blank client
+  s.IN_B AND r.client_code_source = 'Allied state fallback (APC region row for the state)'
+    AND NOT IFNULL(s.CONTRACT_ID = 'CHC8644' AND s.INITIAL_START_DATE >= '2025-01-01', FALSE) AS DO_CCR
+FROM `cynetdatabase.rr_project_data.tmp_20261217_src` s
+JOIN `cynetdatabase.rr_project_data.tmp_20261217_resolved` r USING (DEAL_SHEET_ID)
+LEFT JOIN sept sp ON sp.k = s.DEAL_SHEET_ID;
+SELECT SRC, COUNTIF(DO_RCR) do_rcr, COUNTIF(IN_A AND NOT DO_RCR AND OCT_RCR IS NOT NULL AND TRIM(IFNULL(CUR_RCR,''))!=OCT_RCR) a_skipped_changed_since,
+  COUNTIF(DO_CCR) do_ccr, COUNTIF(IN_B AND NOT DO_CCR) b_no_fallback FROM `cynetdatabase.rr_project_data.tmp_20261217_plan` GROUP BY 1;
+
+-- 2026-12-17: backup, then apply tmp_20261217_plan (recruiter Sept->Oct 2025 for pre-2025 rows; Allied state fallback APC).
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261217_cluster_rules_deal_sheet` AS
+SELECT * FROM `cynetdatabase.rr_project_data.cynet_health_deal_sheet`
+WHERE ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.tmp_20261217_plan` WHERE SRC = 'ds' AND (DO_RCR OR DO_CCR));
+CREATE TABLE `cynetdatabase.rr_project_data.bkp_20261217_cluster_rules_runrate` AS
+SELECT * FROM `cynetdatabase.rr_project_data.all_CH_data_runrate`
+WHERE ID IN (SELECT ID FROM `cynetdatabase.rr_project_data.tmp_20261217_plan` WHERE SRC = 'rr' AND (DO_RCR OR DO_CCR));
+
+UPDATE `cynetdatabase.rr_project_data.cynet_health_deal_sheet` t
+SET RECRUITER_CLUSTER_REGION = IF(p.DO_RCR, p.OCT_RCR, t.RECRUITER_CLUSTER_REGION),
+    CLIENT_CLUSTER_REGION    = IF(p.DO_CCR, p.client_code, t.CLIENT_CLUSTER_REGION),
+    CLUSTER_TYPE             = IF(p.DO_CCR AND TRIM(IFNULL(t.CLUSTER_TYPE, '')) = '', p.client_cluster_type, t.CLUSTER_TYPE)
+FROM `cynetdatabase.rr_project_data.tmp_20261217_plan` p
+WHERE p.SRC = 'ds' AND (p.DO_RCR OR p.DO_CCR) AND t.ID = p.ID;
+
+UPDATE `cynetdatabase.rr_project_data.all_CH_data_runrate` t
+SET RECRUITER_CLUSTER_REGION = IF(p.DO_RCR, p.OCT_RCR, t.RECRUITER_CLUSTER_REGION),
+    CLIENT_CLUSTER_REGION    = IF(p.DO_CCR, p.client_code, t.CLIENT_CLUSTER_REGION),
+    CLUSTER_TYPE             = IF(p.DO_CCR AND TRIM(IFNULL(t.CLUSTER_TYPE, '')) = '', p.client_cluster_type, t.CLUSTER_TYPE)
+FROM `cynetdatabase.rr_project_data.tmp_20261217_plan` p
+WHERE p.SRC = 'rr' AND (p.DO_RCR OR p.DO_CCR) AND t.ID = p.ID;
+
+SELECT 'ds' t, (SELECT COUNT(*) FROM `cynetdatabase.rr_project_data.bkp_20261217_cluster_rules_deal_sheet`) backed_up,
+  COUNTIF(p.DO_CCR AND (d.CLIENT_CLUSTER_REGION != p.client_code OR d.CLUSTER_TYPE != p.client_cluster_type)) ccr_mismatch,
+  COUNTIF(p.DO_RCR AND d.RECRUITER_CLUSTER_REGION != p.OCT_RCR) rcr_mismatch, COUNT(*) planned
+FROM `cynetdatabase.rr_project_data.tmp_20261217_plan` p JOIN `cynetdatabase.rr_project_data.cynet_health_deal_sheet` d ON d.ID = p.ID
+WHERE p.SRC = 'ds' AND (p.DO_RCR OR p.DO_CCR)
+UNION ALL
+SELECT 'rr', (SELECT COUNT(*) FROM `cynetdatabase.rr_project_data.bkp_20261217_cluster_rules_runrate`),
+  COUNTIF(p.DO_CCR AND (d.CLIENT_CLUSTER_REGION != p.client_code OR d.CLUSTER_TYPE != p.client_cluster_type)),
+  COUNTIF(p.DO_RCR AND d.RECRUITER_CLUSTER_REGION != p.OCT_RCR), COUNT(*)
+FROM `cynetdatabase.rr_project_data.tmp_20261217_plan` p JOIN `cynetdatabase.rr_project_data.all_CH_data_runrate` d ON d.ID = p.ID
+WHERE p.SRC = 'rr' AND (p.DO_RCR OR p.DO_CCR);

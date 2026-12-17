@@ -8,15 +8,15 @@
  *
  * Scope is cynet_health_deal_sheet only — see CLUSTER_REGION_TABLE_IDS.
  *
- * Step 0 — pre-cluster placements (user rule 2026-12-15): original start (INITIAL_START_DATE, else
- *   START_DATE) OR SUBMISSION_DATE before 2025-01-01 (CLUSTER_RULES_START_DATE). Both sides read
- *   September 2025 (PRE_CLUSTER_REFERENCE_DATE): the recruiter's log code in force on that date and
- *   the client's new_cluster_model row in force on it (the 2025-09-01 snapshot), with the type from
- *   that row. Every other date rule below (Government submission date, post-June extension,
+ * Step 0 — pre-cluster placements (user rules 2026-12-15, 2026-12-17): original start
+ *   (INITIAL_START_DATE, else START_DATE) OR SUBMISSION_DATE before 2025-01-01
+ *   (CLUSTER_RULES_START_DATE). The recruiter reads October 2025 (PRE_CLUSTER_RECRUITER_DATE, the
+ *   log code in force on 2025-10-31); the client reads September 2025 (PRE_CLUSTER_REFERENCE_DATE,
+ *   the new_cluster_model 2025-09-01 snapshot), with the type from that row. Every other date rule below (Government submission date, post-June extension,
  *   health_system_cluster window, Regional era, national / Government alignment) is skipped, so
  *   these rows are always Cluster/Government, never Regional, and both targets are "NA".
  *   Replaces the 2026-12-14 rule that left pre-2025 submissions blank. The RR-Dashboard report
- *   reads 2025-10-31 instead (no client snapshot exists for October, so the client side agrees).
+ *   reads 2025-10-31 for both (no client snapshot exists for October, so the client side agrees).
  *
  * Step 1 — recruiter's CLUSTER (keyed on ASSIGNMENT_RECRUITER_EMAIL) from rr_project_data.Recruiter_Region_logs
  *   since 2026-11-04, as a change log: a blank / NA region is "NA"; an END_DATE on/after 2026-05-31 with
@@ -48,7 +48,12 @@
  *      MSP dropped the state, or the client's data stopped before the table's did; before the
  *      log: pre-2025 -> the 2025-09-30 row (unreachable after Step 0), else the client's earliest row unless the client was
  *      added to the table later than the table began.
- *   CLUSTER_TYPE comes from (a) or (c); (b) has no type.
+ *   CLUSTER_TYPE comes from (a), (c) or (c2); (b) has no type.
+ *   c2. Allied state fallback (user rule 2026-12-17): an Allied OFFERING placement whose client
+ *      matched nothing in (a)-(c) (lookup date before the cutover) takes the new_cluster_model APC
+ *      region row covering its state (APC-1 North East .. APC-4 South West / Pacific West), whatever
+ *      the recruiter. Non-Allied placements with no client match stay blank. A client named
+ *      "Therapy" never matches (it is the Specialty Cluster's profession list, not a client).
  *   d. Regional era (that lookup date >= 2026-06-01): a client the Client Region tab
  *      (rr_project_data.client_alignment_enriched, current rows) lists under DIVISION Government
  *      for the placement's state is Government with that REGION_CODE, over (a)-(c). Additive:
@@ -155,8 +160,10 @@ const LOG_ERA_START_DATE = "2025-01-01";
  * OR submission is before it is a pre-cluster placement: both sides read PRE_CLUSTER_REFERENCE_DATE.
  */
 const CLUSTER_RULES_START_DATE = "2025-01-01";
-/** September 2025: the recruiter log and the new_cluster_model snapshot (2025-09-01) in force then. */
+/** Client side of a pre-cluster placement: the new_cluster_model snapshot (2025-09-01) in force then. */
 const PRE_CLUSTER_REFERENCE_DATE = "2025-09-30";
+/** Recruiter side of a pre-cluster placement: the log code in force at the end of October 2025. */
+const PRE_CLUSTER_RECRUITER_DATE = "2025-10-31";
 /** Fallback for a pre-2025 lookup date; Step 0 already sends every such row to the same date. */
 const PRE_LOG_REFERENCE_DATE = PRE_CLUSTER_REFERENCE_DATE;
 /** The report reads health_system_cluster only for submissions in this window. */
@@ -201,7 +208,7 @@ const AS_OF_DATE_SOURCE = Object.freeze({
 
 const RECRUITER_CODE_SOURCE = Object.freeze({
   LOG: "recruiter region log",
-  PRE_LOG_REFERENCE: `log as of ${PRE_CLUSTER_REFERENCE_DATE} (pre-2025 placement)`,
+  PRE_LOG_REFERENCE: `log as of ${PRE_CLUSTER_RECRUITER_DATE} (pre-2025 placement)`,
   SNAPSHOT: "rec_cluster (not in log)",
   REMOVED: "removed in log",
   BEFORE_LOG: "log starts after placement",
@@ -211,6 +218,7 @@ const RECRUITER_CODE_SOURCE = Object.freeze({
 
 const CLIENT_CODE_SOURCE = Object.freeze({
   ALLIED_REGION: "new_cluster_model APC region row",
+  ALLIED_STATE: "Allied state fallback (APC region row for the state)",
   HEALTH_SYSTEM_CLUSTER: "health_system_cluster (Jan-May 2025 submission)",
   NEW_CLUSTER_MODEL: "new_cluster_model",
   SPOT_PROJECT: "special project client (recruiter code)",
@@ -477,7 +485,7 @@ function recruiterLogPassSql(p, req) {
       SELECT r.DEAL_SHEET_ID, l.new_code
       FROM ${req} r
       JOIN rec_log l ON l.rec_email = r.rec_email
-      WHERE r.as_of_date < DATE '${LOG_ERA_START_DATE}' AND l.eff <= DATE '${PRE_LOG_REFERENCE_DATE}'
+      WHERE r.as_of_date < DATE '${LOG_ERA_START_DATE}' AND l.eff <= DATE '${PRE_CLUSTER_RECRUITER_DATE}'
       QUALIFY ROW_NUMBER() OVER (
         PARTITION BY r.DEAL_SHEET_ID ORDER BY l.eff DESC, IF(l.new_code = '${REGION_LOG_NA}', 1, 0), l.new_code
       ) = 1
@@ -769,7 +777,7 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ${govTypeSql("ca.ctype")} OR ${govCodeSql("ca.code")} OR ga.DEAL_SHEET_ID IS NOT NULL AS client_gov_a,
         -- resolveAlignmentAsOfDate
         CASE
-          WHEN b.pre_cluster THEN DATE '${PRE_CLUSTER_REFERENCE_DATE}'
+          WHEN b.pre_cluster THEN DATE '${PRE_CLUSTER_RECRUITER_DATE}'
           WHEN (${govTypeSql("ca.ctype")} OR ${govCodeSql("ca.code")} OR ga.DEAL_SHEET_ID IS NOT NULL)
             AND b.sub IS NOT NULL THEN b.sub
           WHEN b.is_ext AND b.post_june_ext THEN COALESCE(b.sub, b.ost, b.st)
@@ -859,6 +867,32 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
         ORDER BY IF(n_in_force > 0, d, NULL) DESC, IF(n_in_force > 0, NULL, d) ASC, code_up
       ) = 1
     ),
+    -- Allied state fallback: any Allied placement's APC region row for its state, used only when
+    -- the client matched nothing (see client_cluster).
+    allied_state_pool AS (
+      SELECT b.DEAL_SHEET_ID, b.client_lookup_date AS L, n.code, n.ctype, n.code_up, n.d
+      FROM b2 b
+      JOIN ncm_rows n ON n.is_apc AND n.is_region_row
+      WHERE EXISTS (SELECT 1 FROM UNNEST(n.name_parts) np JOIN UNNEST(b.placement_region_parts) pp ON np = pp)
+        AND b.is_allied
+        AND b.client_up != 'THERAPY'
+        AND b.client_lookup_date IS NOT NULL
+        AND b.client_lookup_date < ${cut}
+    ),
+    allied_state_pick AS (
+      SELECT DEAL_SHEET_ID, code, ctype
+      FROM (
+        SELECT
+          a.*,
+          COUNTIF(a.d <= a.L) OVER (PARTITION BY a.DEAL_SHEET_ID) AS n_in_force
+        FROM allied_state_pool a
+      )
+      WHERE IF(n_in_force > 0, d <= L, TRUE)
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY DEAL_SHEET_ID
+        ORDER BY IF(n_in_force > 0, d, NULL) DESC, IF(n_in_force > 0, NULL, d) ASC, code_up
+      ) = 1
+    ),
     -- health_system_cluster, for Jan-May 2025 submissions only. Exact client name and state.
     hsc_pick AS (
       SELECT b.DEAL_SHEET_ID, TRIM(h.Cluster_Code) AS code
@@ -884,24 +918,29 @@ function buildClusterRegionResolvedSql(tableId, options = {}) {
           WHEN ga.DEAL_SHEET_ID IS NOT NULL THEN ga.code
           WHEN ap.DEAL_SHEET_ID IS NOT NULL THEN ap.code
           WHEN hp.DEAL_SHEET_ID IS NOT NULL THEN hp.code
-          ELSE cb.code
+          WHEN cb.code IS NOT NULL THEN cb.code
+          -- Allied placement whose client matched nothing: the APC region row for its state.
+          ELSE asp.code
         END AS client_cluster,
         CASE
           WHEN ga.DEAL_SHEET_ID IS NOT NULL THEN '${PROGRAMME.GOVERNMENT}'
           WHEN ap.DEAL_SHEET_ID IS NOT NULL THEN ap.ctype
-          ELSE cb.ctype
+          WHEN hp.DEAL_SHEET_ID IS NOT NULL OR cb.code IS NOT NULL THEN cb.ctype
+          ELSE asp.ctype
         END AS client_cluster_type,
         CASE
           WHEN ga.DEAL_SHEET_ID IS NOT NULL THEN '${CLIENT_CODE_SOURCE.GOVERNMENT_ALIGNMENT}'
           WHEN ap.DEAL_SHEET_ID IS NOT NULL THEN '${CLIENT_CODE_SOURCE.ALLIED_REGION}'
           WHEN hp.DEAL_SHEET_ID IS NOT NULL THEN '${CLIENT_CODE_SOURCE.HEALTH_SYSTEM_CLUSTER}'
           WHEN cb.code IS NOT NULL THEN CONCAT('${CLIENT_CODE_SOURCE.NEW_CLUSTER_MODEL} (', cb.matched_on, ')')
+          WHEN asp.DEAL_SHEET_ID IS NOT NULL THEN '${CLIENT_CODE_SOURCE.ALLIED_STATE}'
           ELSE '${CLIENT_CODE_SOURCE.NO_MATCH}'
         END AS client_cluster_source,
         cb.matched_on AS client_matched_on
       FROM b2 b
       LEFT JOIN cb_out cb ON cb.DEAL_SHEET_ID = b.DEAL_SHEET_ID
       LEFT JOIN allied_pick ap ON ap.DEAL_SHEET_ID = b.DEAL_SHEET_ID
+      LEFT JOIN allied_state_pick asp ON asp.DEAL_SHEET_ID = b.DEAL_SHEET_ID
       LEFT JOIN hsc_pick hp ON hp.DEAL_SHEET_ID = b.DEAL_SHEET_ID
       LEFT JOIN gov_alignment ga ON ga.DEAL_SHEET_ID = b.DEAL_SHEET_ID
     ),
@@ -1362,6 +1401,7 @@ module.exports = {
   LOG_ERA_START_DATE,
   CLUSTER_RULES_START_DATE,
   PRE_CLUSTER_REFERENCE_DATE,
+  PRE_CLUSTER_RECRUITER_DATE,
   PRE_LOG_REFERENCE_DATE,
   SPOT_PROJECT_CODES,
   PROGRAMME,
