@@ -10447,7 +10447,13 @@ async function finalizeDealSheetRowForResponse(row, baseline, options = {}) {
   return finalized;
 }
 
+/** The shared BigQuery client (same auth as every write here), for modules with their own tables. */
+function getBigQueryClient() {
+  return bigquery;
+}
+
 module.exports = {
+  getBigQueryClient,
   escapeSqlString,
   HIERARCHY_FROZEN_STATUS_PREFIXES,
   isHierarchyFrozenStatus,

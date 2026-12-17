@@ -15,6 +15,8 @@
  * 8. inorganicHierarchyLogSync — HTTP manual/debug trigger for the audit log scan (see 4.)
  * 9. aitaWebhookSyncTriggerHealth — scheduled AITA candidate webhook (Health STARTED / ENDED /
  *    ENDED<30); aitaWebhookSyncHealth is its HTTP twin (dry_run=true to preview)
+ * 10. nexusClientLogsSyncTrigger — scheduled Nexus client details history (nexus_client_logs),
+ *     weekdays 10:00 ET + resume slots; nexusClientLogsSync is its HTTP twin
  */
 
 const { onRequest } = require("firebase-functions/v2/https");
@@ -34,6 +36,7 @@ const {
   resolveBulkBackfillMaxPlacementIds,
 } = require("./syncService");
 const { syncPeopleStrongEmployeeDetailsToBigQuery } = require("./peoplestrongEmployeeDetailsService");
+const { runNexusClientLogsSync } = require("./nexusClientLogsService");
 const { logLine, logError, withTimingAsync } = require("./logger");
 const { withRunLock } = require("./syncRunLock");
 const { startDateOnOrAfterUtcMin, effectiveMinFilterDate } = require("./columnMappings");
@@ -783,6 +786,68 @@ exports.peoplestrongEmployeeDetailsSyncTrigger = onSchedule(
     memory: SCHEDULE_MEMORY,
   },
   peoplestrongScheduledSync("peoplestrongEmployeeDetailsSyncTrigger")
+);
+
+/**
+ * Nexus client details history (nexus_client_logs): every Nexus client + offering, a new row when
+ * anything tracked changes. One logical run per weekday: the 10:00 ET slot starts it, and because a
+ * full read is ~25-55 min against a 30-min scheduled-function cap, the 10:30 / 11:00 / 11:30 slots
+ * resume it from its Firestore checkpoint. Once the day's run is DONE the later slots do nothing.
+ */
+const NEXUS_CLIENT_LOGS_LOCK = "nexus-client-logs";
+
+async function runNexusClientLogsLocked(label, opts) {
+  const { ran, result } = await withRunLock(NEXUS_CLIENT_LOGS_LOCK, { label }, () =>
+    runNexusClientLogsSync(opts)
+  );
+  if (!ran) logLine(`[${label}] another nexus client logs run holds the lock — skipped`);
+  return { ran, result };
+}
+
+exports.nexusClientLogsSyncTrigger = onSchedule(
+  {
+    schedule: "0,30 10,11 * * 1-5",
+    timeZone: "America/New_York",
+    region: REGION,
+    timeoutSeconds: SCHEDULE_TIMEOUT_SEC,
+    memory: SCHEDULE_MEMORY,
+  },
+  async (event) => {
+    const label = "nexusClientLogsSyncTrigger";
+    logLine(
+      `[${label}] Gen2 onSchedule region=${REGION} scheduleTime=${event.scheduleTime || "n/a"} jobName=${event.jobName || "n/a"}`
+    );
+    return withTimingAsync(label, () =>
+      // 25 of the 30 minutes: the rest covers the lock, checkpoint writes and the finalize reserve.
+      runNexusClientLogsLocked(label, { budgetMs: (SCHEDULE_TIMEOUT_SEC - 300) * 1000 })
+    );
+  }
+);
+
+/**
+ * HTTP twin, for the first full load and manual re-runs. Up to 55 minutes in one go.
+ * Query: start_new=true restarts today's run from scratch.
+ */
+exports.nexusClientLogsSync = onRequest(
+  {
+    region: REGION,
+    timeoutSeconds: HTTP_TIMEOUT_SEC,
+    memory: HTTP_MEMORY,
+  },
+  async (req, res) => {
+    const label = "nexusClientLogsSync";
+    const wallStartMs = Date.now();
+    try {
+      const startNew = String(req.query?.start_new || "").toLowerCase() === "true";
+      const out = await withTimingAsync(label, () =>
+        runNexusClientLogsLocked(label, { budgetMs: (HTTP_TIMEOUT_SEC - 300) * 1000, startNew })
+      );
+      res.status(200).json({ success: true, ...out, executionTimeMs: Date.now() - wallStartMs });
+    } catch (error) {
+      logError(`[${label}] FAILED`, error);
+      res.status(500).json({ success: false, error: error.message, executionTimeMs: Date.now() - wallStartMs });
+    }
+  }
 );
 
 /**

@@ -1,0 +1,780 @@
+/**
+ * Nexus client details -> BigQuery history (nexus_client_logs).
+ *
+ * WHAT IT STORES
+ * One row per client OFFERING (a client with no offering gets one row with the offering columns
+ * blank), carrying the client fields the deal sheet already brings, the offering's MSP / type, the
+ * client status and division, and the offering's three sales reps (id + name + email). Every Nexus
+ * client is covered — ACTIVE, PROSPECT, PENDING, INACTIVE, ON HOLD — not only deal-sheet clients.
+ *
+ * HISTORY, NOT OVERWRITE
+ * A run compares the fresh Nexus snapshot with the table's current rows (IS_CURRENT). A key whose
+ * tracked columns changed gets its current row closed (END_DATE, IS_CURRENT=FALSE) and a new row
+ * (ACTIVITY_TYPE=UPDATED, CHANGED_FIELDS lists what moved). A key that disappeared from Nexus gets a
+ * REMOVED row; one that comes back gets RESTORED. Unchanged keys write nothing.
+ * Rep names / emails are not tracked: a rep renaming themselves in Nexus would otherwise open a new
+ * row on every offering they own. Only a change of rep ID opens one.
+ *
+ * WHY IT RUNS IN STAGES
+ * Nexus cannot list "what changed since": /api/clients/ and /api/client-offerings/ reject every
+ * modified-date filter, and editing an offering does not move the client's modified_date (246 of 400
+ * clients sampled on 2026-12-17 had an offering edited after the client). So every run re-reads
+ * everything: 24 client pages plus one offerings call per client (~23,800). The plain offerings list
+ * cannot be paged instead — pages past ~150 (1000/page) time out at 45s on Nexus's side.
+ * At 20 parallel that is ~32 minutes, over the 30-minute cap Firebase puts on a scheduled function.
+ * So a run is split into phases recorded in a Firestore checkpoint, and fetched data is parked in a
+ * staging table between invocations:
+ *
+ *   CLIENTS    fetch every client page -> staging (ROW_KIND=CLIENT)
+ *   OFFERINGS  walk client ids in order, fetch their offerings -> staging (ROW_KIND=OFFERING); a
+ *              client whose call failed is parked as ROW_KIND=FAILED and left untouched by the diff
+ *   FINALIZE   resolve rep names/emails, then one SQL script diffs staging against the history table
+ *   DONE       nothing left for this date
+ *
+ * The 10:00 ET trigger starts the day's run; the 10:30 / 11:00 / 11:30 slots resume it if it is not
+ * finished and do nothing once it is. Logically it is one sync per weekday.
+ */
+
+const config = require("./config");
+const { logLine, logError } = require("./logger");
+const {
+  buildUrl,
+  getNexusAccessToken,
+  nexusGetJsonWithRetry,
+  nexusFetchAllJson,
+  isNotFoundNexusError,
+  sleep,
+} = require("./nexusClient");
+const { mapClientToBq, mapMspFromClientOfferingRow } = require("./columnMappings");
+const { getBigQueryClient, escapeSqlString } = require("./bigQueryClient");
+
+const LOG_PREFIX = "[nexus client logs]";
+
+/** org_client_status ids (Nexus status master, model CLIENT). Anything else stores its raw id. */
+const CLIENT_STATUS_LABELS = Object.freeze({
+  324: "Active",
+  325: "Prospect",
+  326: "Pending",
+  327: "Inactive",
+  806: "On Hold",
+});
+
+const PHASE = Object.freeze({
+  CLIENTS: "CLIENTS",
+  OFFERINGS: "OFFERINGS",
+  FINALIZE: "FINALIZE",
+  DONE: "DONE",
+});
+
+const ROW_KIND = Object.freeze({ CLIENT: "CLIENT", OFFERING: "OFFERING", FAILED: "FAILED" });
+
+/** Columns that come from the client record (same names + logic as the deal sheet). */
+const CLIENT_COLUMNS = Object.freeze([
+  { name: "FACILITY_NAME", type: "STRING" },
+  { name: "CITY_ZIPCODE", type: "STRING" },
+  { name: "CLIENT_STATE", type: "STRING" },
+  { name: "REGION", type: "STRING" },
+  { name: "NEXUS_PARENT_CLIENT_ID", type: "INT64" },
+  { name: "PARENT_CLIENT_NAME", type: "STRING" },
+  { name: "CLIENT_STATUS_ID", type: "INT64" },
+  { name: "CLIENT_STATUS", type: "STRING" },
+  { name: "PRIMARY_DIVISION", type: "STRING" },
+]);
+
+/** Columns that come from the client offering. */
+const OFFERING_COLUMNS = Object.freeze([
+  { name: "OFFERING", type: "STRING" },
+  { name: "SUB_OFFERING", type: "STRING" },
+  { name: "MSP_ID", type: "INT64" },
+  { name: "MSP_NAME", type: "STRING" },
+  { name: "LINE_OF_BUSINESS", type: "STRING" },
+  { name: "CLIENT_TYPE", type: "STRING" },
+  { name: "SALES_REP_ID", type: "INT64" },
+  { name: "SECONDARY_SALES_REP_ID", type: "INT64" },
+  { name: "PERMANENT_SALES_REP_ID", type: "INT64" },
+]);
+
+/** Offering rep id column -> the prefix of its _NAME / _EMAIL columns. */
+const REP_ID_COLUMNS = Object.freeze({
+  SALES_REP_ID: "SALES_REP",
+  SECONDARY_SALES_REP_ID: "SECONDARY_SALES_REP",
+  PERMANENT_SALES_REP_ID: "PERMANENT_SALES_REP",
+});
+
+/** A change in any of these opens a new history row. Rep names / emails are deliberately absent. */
+const TRACKED_COLUMNS = Object.freeze([...CLIENT_COLUMNS, ...OFFERING_COLUMNS].map((c) => c.name));
+
+/** Final table, in column order. */
+const LOG_TABLE_SCHEMA = Object.freeze([
+  { name: "LOG_ID", type: "STRING", mode: "REQUIRED" },
+  { name: "CLIENT_ID", type: "INT64", mode: "REQUIRED" },
+  { name: "OFFERING_ROW_ID", type: "INT64" },
+  { name: "ACTIVITY_TYPE", type: "STRING" },
+  { name: "CHANGED_FIELDS", type: "STRING" },
+  { name: "EFFECTIVE_DATE", type: "DATE" },
+  { name: "END_DATE", type: "DATE" },
+  { name: "IS_CURRENT", type: "BOOL" },
+  { name: "FACILITY_NAME", type: "STRING" },
+  { name: "CITY_ZIPCODE", type: "STRING" },
+  { name: "CLIENT_STATE", type: "STRING" },
+  { name: "REGION", type: "STRING" },
+  { name: "NEXUS_PARENT_CLIENT_ID", type: "INT64" },
+  { name: "PARENT_CLIENT_NAME", type: "STRING" },
+  { name: "OFFERING", type: "STRING" },
+  { name: "SUB_OFFERING", type: "STRING" },
+  { name: "MSP_ID", type: "INT64" },
+  { name: "MSP_NAME", type: "STRING" },
+  { name: "LINE_OF_BUSINESS", type: "STRING" },
+  { name: "CLIENT_TYPE", type: "STRING" },
+  { name: "CLIENT_STATUS_ID", type: "INT64" },
+  { name: "CLIENT_STATUS", type: "STRING" },
+  { name: "PRIMARY_DIVISION", type: "STRING" },
+  { name: "SALES_REP_ID", type: "INT64" },
+  { name: "SALES_REP_NAME", type: "STRING" },
+  { name: "SALES_REP_EMAIL", type: "STRING" },
+  { name: "SECONDARY_SALES_REP_ID", type: "INT64" },
+  { name: "SECONDARY_SALES_REP_NAME", type: "STRING" },
+  { name: "SECONDARY_SALES_REP_EMAIL", type: "STRING" },
+  { name: "PERMANENT_SALES_REP_ID", type: "INT64" },
+  { name: "PERMANENT_SALES_REP_NAME", type: "STRING" },
+  { name: "PERMANENT_SALES_REP_EMAIL", type: "STRING" },
+  { name: "SYNC_TIMESTAMP", type: "TIMESTAMP" },
+]);
+
+/** Staging table: one day's raw snapshot, between invocations. */
+const STAGING_TABLE_SCHEMA = Object.freeze([
+  { name: "RUN_DATE", type: "DATE", mode: "REQUIRED" },
+  { name: "ROW_KIND", type: "STRING", mode: "REQUIRED" },
+  { name: "LOADED_AT", type: "TIMESTAMP" },
+  { name: "CLIENT_ID", type: "INT64", mode: "REQUIRED" },
+  { name: "OFFERING_ROW_ID", type: "INT64" },
+  ...CLIENT_COLUMNS,
+  ...OFFERING_COLUMNS,
+  { name: "ERROR", type: "STRING" },
+]);
+
+function settings() {
+  const s = config.nexusClientLogs || {};
+  return {
+    datasetId: s.datasetId || config.datasetId,
+    tableId: s.tableId || "nexus_client_logs",
+    stagingTableId: s.stagingTableId || "nexus_client_logs_staging",
+    checkpointKey: s.checkpointKey || "nexus-client-logs",
+    clientsPerPage: s.clientsPerPage || 1000,
+    concurrency: s.concurrency || 20,
+    batchDelayMs: s.batchDelayMs ?? 150,
+    clientsPerChunk: s.clientsPerChunk || 400,
+    finalizeReserveMs: s.finalizeReserveMs || 6 * 60 * 1000,
+    missingVerifyCap: s.missingVerifyCap || 300,
+    stagingKeepDays: s.stagingKeepDays || 3,
+  };
+}
+
+function fqn(datasetId, tableId) {
+  return `\`${config.projectId}.${datasetId}.${tableId}\``;
+}
+
+function toIntOrNull(v) {
+  if (v == null || v === "") return null;
+  const raw = typeof v === "object" ? v.id : v;
+  if (raw == null || raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.trunc(n) : null;
+}
+
+function toStrOrNull(v) {
+  if (v == null) return null;
+  const s = String(v).trim();
+  return s === "" ? null : s;
+}
+
+/** YYYY-MM-DD in America/New_York — the business day the run belongs to. */
+function easternDateString(nowMs = Date.now()) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(nowMs));
+}
+
+function clientStatusLabel(id) {
+  if (id == null) return null;
+  return CLIENT_STATUS_LABELS[id] || String(id);
+}
+
+/** Client record -> CLIENT_COLUMNS, reusing the deal sheet's mapClientToBq for the shared columns. */
+function mapNexusClientRow(client) {
+  const parentName = client?.parent_client && typeof client.parent_client === "object"
+    ? toStrOrNull(client.parent_client.name)
+    : null;
+  const base = mapClientToBq(client, parentName);
+  const statusId = toIntOrNull(client?.org_client_status);
+  return {
+    CLIENT_ID: toIntOrNull(client?.id),
+    FACILITY_NAME: toStrOrNull(base.FACILITY_NAME),
+    CITY_ZIPCODE: base.CITY_ZIPCODE ?? null,
+    CLIENT_STATE: base.CLIENT_STATE ?? null,
+    REGION: base.REGION ?? null,
+    NEXUS_PARENT_CLIENT_ID: base.NEXUS_PARENT_CLIENT_ID ?? null,
+    PARENT_CLIENT_NAME: base.PARENT_CLIENT_NAME ?? null,
+    CLIENT_STATUS_ID: statusId,
+    CLIENT_STATUS: clientStatusLabel(statusId),
+    PRIMARY_DIVISION: toStrOrNull(client?.primary_division?.name),
+  };
+}
+
+/** Client offering -> OFFERING_COLUMNS (MSP via the deal sheet's mapMspFromClientOfferingRow). */
+function mapNexusOfferingRow(offering) {
+  const msp = mapMspFromClientOfferingRow(offering);
+  return {
+    OFFERING_ROW_ID: toIntOrNull(offering?.id),
+    OFFERING: toStrOrNull(offering?.offering),
+    SUB_OFFERING: toStrOrNull(offering?.sub_offering),
+    MSP_ID: msp.MSP_ID ?? null,
+    MSP_NAME: msp.MSP_NAME ?? null,
+    LINE_OF_BUSINESS: msp.LINE_OF_BUSINESS ?? null,
+    CLIENT_TYPE: toStrOrNull(offering?.client_setting_type?.value),
+    SALES_REP_ID: toIntOrNull(offering?.sales_rep),
+    SECONDARY_SALES_REP_ID: toIntOrNull(offering?.secondary_sales_rep),
+    PERMANENT_SALES_REP_ID: toIntOrNull(offering?.permanent_sales_rep),
+  };
+}
+
+/** Nexus user -> { name, email }. */
+function mapNexusUser(user) {
+  const name = [user?.first_name, user?.last_name].map(toStrOrNull).filter(Boolean).join(" ");
+  return { name: name || null, email: toStrOrNull(user?.email) };
+}
+
+function itemsOf(json) {
+  if (Array.isArray(json)) return json;
+  return Array.isArray(json?.results) ? json.results : [];
+}
+
+// ---------------------------------------------------------------------------------------------
+// BigQuery helpers
+// ---------------------------------------------------------------------------------------------
+
+async function loadRows(rows, tableId, deps = {}) {
+  if (!rows.length) return 0;
+  const { datasetId } = settings();
+  const bq = deps.bigquery || getBigQueryClient();
+  const table = bq.dataset(datasetId).table(tableId);
+  const buffer = Buffer.from(rows.map((r) => JSON.stringify(r)).join("\n"), "utf8");
+  const meta = await new Promise((resolve, reject) => {
+    const stream = table.createWriteStream({
+      sourceFormat: "NEWLINE_DELIMITED_JSON",
+      writeDisposition: "WRITE_APPEND",
+      createDisposition: "CREATE_NEVER",
+    });
+    stream.on("error", reject);
+    stream.on("job", (job) => {
+      job.on("error", reject);
+      job.on("complete", resolve);
+    });
+    stream.end(buffer);
+  });
+  const errors = meta?.status?.errors;
+  if (Array.isArray(errors) && errors.length) {
+    throw new Error(`${LOG_PREFIX} load into ${tableId} failed: ${JSON.stringify(errors.slice(0, 3))}`);
+  }
+  return Number(meta?.statistics?.load?.outputRows ?? rows.length);
+}
+
+async function query(sql, deps = {}) {
+  const bq = deps.bigquery || getBigQueryClient();
+  const [job] = await bq.createQueryJob({ query: sql });
+  const [rows] = await job.getQueryResults();
+  return rows;
+}
+
+function stagingRow(runDate, kind, loadedAt, fields) {
+  const row = { RUN_DATE: runDate, ROW_KIND: kind, LOADED_AT: loadedAt };
+  for (const col of STAGING_TABLE_SCHEMA) {
+    if (row[col.name] !== undefined) continue;
+    row[col.name] = fields[col.name] ?? null;
+  }
+  return row;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Nexus fetch helpers
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * GET many URLs at a bounded concurrency. Never throws for a single URL: each result is
+ * { ok: true, json } or { ok: false, error }, so one bad client cannot sink a whole chunk.
+ */
+async function fetchMany(urls, deps = {}) {
+  const { concurrency, batchDelayMs } = settings();
+  const getToken = deps.getNexusAccessToken || getNexusAccessToken;
+  const fetchAll = deps.nexusFetchAllJson || nexusFetchAllJson;
+  const getOne = deps.nexusGetJsonWithRetry || nexusGetJsonWithRetry;
+  const out = new Array(urls.length);
+  for (let i = 0; i < urls.length; i += concurrency) {
+    if (i > 0 && batchDelayMs > 0) await sleep(batchDelayMs);
+    const slice = urls.slice(i, i + concurrency);
+    const token = await getToken();
+    try {
+      const results = await fetchAll(slice, token);
+      results.forEach((json, j) => { out[i + j] = { ok: true, json }; });
+    } catch (_waveError) {
+      // One URL in the wave failed (the wave throws on the first). Redo each on its own, with retries.
+      for (let j = 0; j < slice.length; j++) {
+        try {
+          out[i + j] = { ok: true, json: await getOne(slice[j], await getToken()) };
+        } catch (error) {
+          out[i + j] = { ok: false, error };
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** Every offering of one client, following `next` in the rare case it spills past one page. */
+async function fetchRemainingOfferingPages(firstJson, deps = {}) {
+  const items = [...itemsOf(firstJson)];
+  let next = firstJson?.next || null;
+  const getOne = deps.nexusGetJsonWithRetry || nexusGetJsonWithRetry;
+  const getToken = deps.getNexusAccessToken || getNexusAccessToken;
+  while (next) {
+    const json = await getOne(next, await getToken());
+    items.push(...itemsOf(json));
+    next = json?.next || null;
+  }
+  return items;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phases
+// ---------------------------------------------------------------------------------------------
+
+/** CLIENTS: every client page into staging, then re-check current clients missing from the list. */
+async function runClientsPhase(runDate, deps = {}) {
+  const s = settings();
+  const base = config.nexus.baseUrl;
+  const getToken = deps.getNexusAccessToken || getNexusAccessToken;
+  const getOne = deps.nexusGetJsonWithRetry || nexusGetJsonWithRetry;
+  const loadedAt = new Date().toISOString();
+
+  const byId = new Map();
+  let url = buildUrl(`${base}/api/clients/`, { per_page: s.clientsPerPage, page: 1 });
+  let pages = 0;
+  let expected = null;
+  while (url) {
+    const json = await getOne(url, await getToken());
+    pages++;
+    if (expected == null && Number.isFinite(Number(json?.count))) expected = Number(json.count);
+    for (const c of itemsOf(json)) {
+      const row = mapNexusClientRow(c);
+      if (row.CLIENT_ID != null) byId.set(row.CLIENT_ID, row);
+    }
+    url = json?.next || null;
+  }
+  logLine(`${LOG_PREFIX} CLIENTS: pages=${pages} nexusCount=${expected ?? "n/a"} distinct=${byId.size}`);
+
+  // The list is newest-first, so a client deleted while we paged shifts the rest up and one row can
+  // be skipped. Before the diff calls anything REMOVED, ask Nexus for each missing current client.
+  const failed = [];
+  const missing = (await query(
+    `SELECT DISTINCT CLIENT_ID FROM ${fqn(s.datasetId, s.tableId)}
+     WHERE IS_CURRENT AND ACTIVITY_TYPE != 'REMOVED'`,
+    deps
+  )).map((r) => Number(r.CLIENT_ID)).filter((id) => !byId.has(id));
+  if (missing.length > s.missingVerifyCap) {
+    // Far more than a paging slip — keep them all as they are rather than mass-remove on a bad read.
+    logError(`${LOG_PREFIX} CLIENTS: ${missing.length} current clients missing from Nexus list (cap ${s.missingVerifyCap}); carrying them forward unchanged`);
+    failed.push(...missing.map((id) => ({ id, error: "missing_from_list_over_cap" })));
+  } else if (missing.length > 0) {
+    const results = await fetchMany(missing.map((id) => `${base}/api/clients/${id}/`), deps);
+    let found = 0;
+    let gone = 0;
+    results.forEach((r, i) => {
+      if (r.ok) {
+        const row = mapNexusClientRow(r.json);
+        if (row.CLIENT_ID != null) { byId.set(row.CLIENT_ID, row); found++; }
+      } else if (isNotFoundNexusError(r.error)) {
+        gone++;
+      } else {
+        failed.push({ id: missing[i], error: String(r.error?.message || r.error).slice(0, 300) });
+      }
+    });
+    logLine(`${LOG_PREFIX} CLIENTS: verified missing=${missing.length} stillInNexus=${found} gone=${gone} failed=${failed.length}`);
+  }
+
+  const rows = [...byId.values()].map((r) => stagingRow(runDate, ROW_KIND.CLIENT, loadedAt, r));
+  for (const f of failed) {
+    rows.push(stagingRow(runDate, ROW_KIND.FAILED, loadedAt, { CLIENT_ID: f.id, ERROR: f.error }));
+  }
+  await loadRows(rows, s.stagingTableId, deps);
+  return { clients: byId.size, failed: failed.length };
+}
+
+/**
+ * OFFERINGS: clients in ascending id order from `cursor`, a chunk at a time, until done or out of
+ * time. Returns the new cursor and whether every client has been covered.
+ */
+async function runOfferingsPhase(runDate, cursor, deadlineMs, deps = {}) {
+  const s = settings();
+  const base = config.nexus.baseUrl;
+  const now = deps.now || Date.now;
+  const ids = (await query(
+    `SELECT DISTINCT CLIENT_ID FROM ${fqn(s.datasetId, s.stagingTableId)}
+     WHERE RUN_DATE = DATE '${runDate}' AND ROW_KIND = '${ROW_KIND.CLIENT}' AND CLIENT_ID > ${Number(cursor) || 0}
+     ORDER BY CLIENT_ID`,
+    deps
+  )).map((r) => Number(r.CLIENT_ID));
+
+  let done = 0;
+  let offeringRows = 0;
+  let failedClients = 0;
+  let lastId = Number(cursor) || 0;
+  for (let i = 0; i < ids.length; i += s.clientsPerChunk) {
+    if (now() >= deadlineMs) {
+      logLine(`${LOG_PREFIX} OFFERINGS: time budget reached; resume after client ${lastId} (${ids.length - i} left)`);
+      return { cursor: lastId, complete: false, clientsDone: done, offeringRows, failedClients };
+    }
+    const chunk = ids.slice(i, i + s.clientsPerChunk);
+    const loadedAt = new Date().toISOString();
+    const urls = chunk.map((id) => buildUrl(`${base}/api/client-offerings/`, { client_id: id, per_page: 100 }));
+    const results = await fetchMany(urls, deps);
+    const rows = [];
+    for (let j = 0; j < chunk.length; j++) {
+      const clientId = chunk[j];
+      const r = results[j];
+      let items = null;
+      if (r.ok) {
+        try {
+          items = await fetchRemainingOfferingPages(r.json, deps);
+        } catch (e) {
+          r.ok = false;
+          r.error = e;
+        }
+      }
+      if (!r.ok) {
+        failedClients++;
+        rows.push(stagingRow(runDate, ROW_KIND.FAILED, loadedAt, {
+          CLIENT_ID: clientId,
+          ERROR: String(r.error?.message || r.error).slice(0, 300),
+        }));
+        continue;
+      }
+      for (const o of items) {
+        const mapped = mapNexusOfferingRow(o);
+        if (mapped.OFFERING_ROW_ID == null) continue;
+        rows.push(stagingRow(runDate, ROW_KIND.OFFERING, loadedAt, { CLIENT_ID: clientId, ...mapped }));
+        offeringRows++;
+      }
+    }
+    await loadRows(rows, s.stagingTableId, deps);
+    done += chunk.length;
+    lastId = chunk[chunk.length - 1];
+    if (deps.onChunk) await deps.onChunk(lastId);
+    logLine(`${LOG_PREFIX} OFFERINGS: clients ${done}/${ids.length} offeringRows=${offeringRows} failedClients=${failedClients} cursor=${lastId}`);
+  }
+  return { cursor: lastId, complete: true, clientsDone: done, offeringRows, failedClients };
+}
+
+/** Rep ids in today's staging -> { id: { name, email } } from /api/users/{id}/. */
+async function resolveRepUsers(runDate, deps = {}) {
+  const s = settings();
+  const repCols = Object.keys(REP_ID_COLUMNS);
+  const ids = (await query(
+    `SELECT DISTINCT id FROM ${fqn(s.datasetId, s.stagingTableId)},
+       UNNEST([${repCols.join(", ")}]) AS id
+     WHERE RUN_DATE = DATE '${runDate}' AND ROW_KIND = '${ROW_KIND.OFFERING}' AND id IS NOT NULL`,
+    deps
+  )).map((r) => Number(r.id));
+  const results = await fetchMany(ids.map((id) => `${config.nexus.baseUrl}/api/users/${id}/`), deps);
+  const users = new Map();
+  let failed = 0;
+  results.forEach((r, i) => {
+    if (r.ok) users.set(ids[i], mapNexusUser(r.json));
+    else failed++;
+  });
+  logLine(`${LOG_PREFIX} FINALIZE: rep users=${ids.length} resolved=${users.size} failed=${failed}`);
+  return users;
+}
+
+function sqlStr(v) {
+  return v == null ? "NULL" : `'${escapeSqlString(v)}'`;
+}
+
+/**
+ * The diff, as one BigQuery script: build the snapshot from staging, compare it with the current
+ * history rows, then close / insert in a single transaction. Re-running it for the same date is a
+ * no-op, because the second pass finds the history already equal to the snapshot.
+ */
+function buildFinalizeSql(runDate, users, syncTimestampIso) {
+  const s = settings();
+  const logTable = fqn(s.datasetId, s.tableId);
+  const stagingTable = fqn(s.datasetId, s.stagingTableId);
+  const userStructs = [...users.entries()].map(
+    ([id, u]) => `STRUCT(${Number(id)} AS ID, ${sqlStr(u.name)} AS NAME, ${sqlStr(u.email)} AS EMAIL)`
+  );
+  const usersSql = userStructs.length
+    ? `[${userStructs.join(",\n      ")}]`
+    : "ARRAY<STRUCT<ID INT64, NAME STRING, EMAIL STRING>>[]";
+
+  const clientCols = CLIENT_COLUMNS.map((c) => c.name);
+  const offeringCols = OFFERING_COLUMNS.map((c) => c.name);
+  const repJoins = Object.entries(REP_ID_COLUMNS).map(
+    ([idCol], i) => `LEFT JOIN users u${i} ON u${i}.ID = o.${idCol}`
+  );
+  const repSelects = Object.entries(REP_ID_COLUMNS).map(
+    ([, prefix], i) => `u${i}.NAME AS ${prefix}_NAME, u${i}.EMAIL AS ${prefix}_EMAIL`
+  );
+  const changedExpr = `ARRAY_TO_STRING([${TRACKED_COLUMNS.map(
+    (col) => `IF(s.${col} IS DISTINCT FROM c.${col}, '${col}', NULL)`
+  ).join(", ")}], ', ')`;
+  const insertCols = LOG_TABLE_SCHEMA.map((c) => c.name);
+  const insertList = insertCols.join(", ");
+  const fromSnap = insertCols.map((col) => {
+    switch (col) {
+      case "LOG_ID": return "GENERATE_UUID()";
+      case "ACTIVITY_TYPE": return "x.ACTIVITY";
+      case "CHANGED_FIELDS": return "x.CHANGED";
+      case "EFFECTIVE_DATE": return "v_run_date";
+      case "END_DATE": return "CAST(NULL AS DATE)";
+      case "IS_CURRENT": return "TRUE";
+      case "SYNC_TIMESTAMP": return "v_sync_ts";
+      default: return `x.${col}`;
+    }
+  }).join(", ");
+  const fromRemoved = insertCols.map((col) => {
+    switch (col) {
+      case "LOG_ID": return "GENERATE_UUID()";
+      case "ACTIVITY_TYPE": return "'REMOVED'";
+      case "CHANGED_FIELDS": return "CAST(NULL AS STRING)";
+      case "EFFECTIVE_DATE": return "v_run_date";
+      case "END_DATE": return "CAST(NULL AS DATE)";
+      case "IS_CURRENT": return "TRUE";
+      case "SYNC_TIMESTAMP": return "v_sync_ts";
+      default: return `r.${col}`;
+    }
+  }).join(", ");
+
+  // Script variables carry a v_ prefix on purpose: BigQuery names are case-insensitive, so a variable
+  // called run_date IS the staging column RUN_DATE inside a query on that table, and
+  // "WHERE RUN_DATE = run_date" is always true (it pulled every staged day into the snapshot).
+  return `
+DECLARE v_run_date DATE DEFAULT DATE '${runDate}';
+DECLARE v_sync_ts TIMESTAMP DEFAULT TIMESTAMP '${syncTimestampIso}';
+
+CREATE TEMP TABLE snap AS
+WITH st AS (
+  SELECT * FROM ${stagingTable} WHERE RUN_DATE = v_run_date
+),
+failed AS (
+  SELECT DISTINCT CLIENT_ID FROM st WHERE ROW_KIND = '${ROW_KIND.FAILED}'
+),
+clients AS (
+  SELECT * FROM st WHERE ROW_KIND = '${ROW_KIND.CLIENT}'
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY CLIENT_ID ORDER BY LOADED_AT DESC) = 1
+),
+offerings AS (
+  SELECT * FROM st WHERE ROW_KIND = '${ROW_KIND.OFFERING}'
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY CLIENT_ID, OFFERING_ROW_ID ORDER BY LOADED_AT DESC) = 1
+),
+users AS (
+  SELECT * FROM UNNEST(${usersSql})
+)
+SELECT
+  cl.CLIENT_ID,
+  o.OFFERING_ROW_ID,
+  ${clientCols.map((c) => `cl.${c}`).join(",\n  ")},
+  ${offeringCols.map((c) => `o.${c}`).join(",\n  ")},
+  ${repSelects.join(",\n  ")}
+FROM clients cl
+LEFT JOIN offerings o ON o.CLIENT_ID = cl.CLIENT_ID
+${repJoins.join("\n")}
+WHERE cl.CLIENT_ID NOT IN (SELECT CLIENT_ID FROM failed);
+
+CREATE TEMP TABLE failed_clients AS
+SELECT DISTINCT CLIENT_ID FROM ${stagingTable}
+WHERE RUN_DATE = v_run_date AND ROW_KIND = '${ROW_KIND.FAILED}';
+
+CREATE TEMP TABLE cur AS
+SELECT * FROM ${logTable} WHERE IS_CURRENT;
+
+CREATE TEMP TABLE changes AS
+SELECT
+  s.*,
+  CASE
+    WHEN c.CLIENT_ID IS NULL THEN 'NEW'
+    WHEN c.ACTIVITY_TYPE = 'REMOVED' THEN 'RESTORED'
+    ELSE 'UPDATED'
+  END AS ACTIVITY,
+  IF(c.CLIENT_ID IS NULL OR c.ACTIVITY_TYPE = 'REMOVED', CAST(NULL AS STRING), ${changedExpr}) AS CHANGED,
+  c.CLIENT_ID IS NOT NULL AS HAD_CURRENT
+FROM snap s
+LEFT JOIN cur c
+  ON c.CLIENT_ID = s.CLIENT_ID AND IFNULL(c.OFFERING_ROW_ID, -1) = IFNULL(s.OFFERING_ROW_ID, -1)
+WHERE c.CLIENT_ID IS NULL
+   OR c.ACTIVITY_TYPE = 'REMOVED'
+   OR ${changedExpr} != '';
+
+CREATE TEMP TABLE removed AS
+SELECT c.*
+FROM cur c
+LEFT JOIN snap s
+  ON s.CLIENT_ID = c.CLIENT_ID AND IFNULL(s.OFFERING_ROW_ID, -1) = IFNULL(c.OFFERING_ROW_ID, -1)
+WHERE s.CLIENT_ID IS NULL
+  AND c.ACTIVITY_TYPE != 'REMOVED'
+  AND c.CLIENT_ID NOT IN (SELECT CLIENT_ID FROM failed_clients);
+
+BEGIN TRANSACTION;
+
+UPDATE ${logTable} t
+SET IS_CURRENT = FALSE,
+    END_DATE = GREATEST(IFNULL(t.EFFECTIVE_DATE, v_run_date), DATE_SUB(v_run_date, INTERVAL 1 DAY))
+FROM (
+  SELECT CLIENT_ID, IFNULL(OFFERING_ROW_ID, -1) AS K FROM changes WHERE HAD_CURRENT
+  UNION DISTINCT
+  SELECT CLIENT_ID, IFNULL(OFFERING_ROW_ID, -1) AS K FROM removed
+) k
+WHERE t.IS_CURRENT AND t.CLIENT_ID = k.CLIENT_ID AND IFNULL(t.OFFERING_ROW_ID, -1) = k.K;
+
+INSERT INTO ${logTable} (${insertList})
+SELECT ${fromSnap} FROM changes x;
+
+INSERT INTO ${logTable} (${insertList})
+SELECT ${fromRemoved} FROM removed r;
+
+COMMIT TRANSACTION;
+
+SELECT
+  (SELECT COUNT(*) FROM snap) AS snapshot_rows,
+  (SELECT COUNTIF(ACTIVITY = 'NEW') FROM changes) AS new_rows,
+  (SELECT COUNTIF(ACTIVITY = 'UPDATED') FROM changes) AS updated_rows,
+  (SELECT COUNTIF(ACTIVITY = 'RESTORED') FROM changes) AS restored_rows,
+  (SELECT COUNT(*) FROM removed) AS removed_rows,
+  (SELECT COUNT(*) FROM failed_clients) AS failed_clients;
+`;
+}
+
+async function runFinalizePhase(runDate, deps = {}) {
+  const users = await resolveRepUsers(runDate, deps);
+  const sql = buildFinalizeSql(runDate, users, new Date().toISOString());
+  const rows = await query(sql, deps);
+  const summary = rows?.[0] || {};
+  logLine(`${LOG_PREFIX} FINALIZE: ${JSON.stringify(summary)}`);
+  return summary;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Orchestration
+// ---------------------------------------------------------------------------------------------
+
+async function readCheckpoint(deps) {
+  if (deps.checkpoint) return deps.checkpoint.get();
+  const { getCheckpointRef } = require("./firestoreWorkspace");
+  const snap = await getCheckpointRef(settings().checkpointKey).get();
+  return snap.exists ? snap.data() : null;
+}
+
+async function writeCheckpoint(state, deps) {
+  const next = { ...state, updatedAt: new Date().toISOString() };
+  if (deps.checkpoint) return deps.checkpoint.set(next);
+  const { getCheckpointRef } = require("./firestoreWorkspace");
+  await getCheckpointRef(settings().checkpointKey).set(next);
+  return next;
+}
+
+/**
+ * Run (or resume) today's sync until it is done or `budgetMs` is spent.
+ *
+ * @param {object} [opts]
+ * @param {number} [opts.budgetMs] - wall-clock budget for this invocation
+ * @param {boolean} [opts.startNew] - restart today's run from scratch even if one is in progress
+ * @param {boolean} [opts.allowStart=true] - false = only resume an unfinished run, never start one
+ * @param {object} [deps] - test seams
+ */
+async function runNexusClientLogsSync(opts = {}, deps = {}) {
+  const s = settings();
+  const now = deps.now || Date.now;
+  const startedMs = now();
+  const budgetMs = Number.isFinite(opts.budgetMs) ? opts.budgetMs : 25 * 60 * 1000;
+  const deadlineMs = startedMs + budgetMs;
+  const runDate = opts.runDate || easternDateString(startedMs);
+
+  let state = await readCheckpoint(deps);
+  const sameDay = state && state.runDate === runDate;
+
+  if (sameDay && state.phase === PHASE.DONE && !opts.startNew) {
+    logLine(`${LOG_PREFIX} run for ${runDate} already DONE — nothing to do`);
+    return { runDate, phase: PHASE.DONE, skipped: true };
+  }
+  if (!sameDay || opts.startNew) {
+    if (opts.allowStart === false) {
+      logLine(`${LOG_PREFIX} no run in progress for ${runDate} and allowStart=false — nothing to do`);
+      return { runDate, skipped: true };
+    }
+    logLine(`${LOG_PREFIX} starting new run for ${runDate}`);
+    await query(
+      `DELETE FROM ${fqn(s.datasetId, s.stagingTableId)}
+       WHERE RUN_DATE = DATE '${runDate}'
+          OR RUN_DATE < DATE_SUB(DATE '${runDate}', INTERVAL ${Number(s.stagingKeepDays)} DAY)`,
+      deps
+    );
+    state = await writeCheckpoint({ runDate, phase: PHASE.CLIENTS, cursor: 0, startedAt: new Date(startedMs).toISOString() }, deps);
+  }
+
+  const result = { runDate };
+
+  if (state.phase === PHASE.CLIENTS) {
+    result.clients = await runClientsPhase(runDate, deps);
+    state = await writeCheckpoint({ ...state, phase: PHASE.OFFERINGS, cursor: 0 }, deps);
+  }
+
+  if (state.phase === PHASE.OFFERINGS) {
+    const offeringDeadline = deadlineMs - s.finalizeReserveMs;
+    let checkpointState = state;
+    const offerings = await runOfferingsPhase(runDate, state.cursor || 0, offeringDeadline, {
+      ...deps,
+      onChunk: async (lastId) => {
+        checkpointState = await writeCheckpoint({ ...checkpointState, cursor: lastId }, deps);
+      },
+    });
+    result.offerings = offerings;
+    state = await writeCheckpoint({
+      ...checkpointState,
+      cursor: offerings.cursor,
+      phase: offerings.complete ? PHASE.FINALIZE : PHASE.OFFERINGS,
+    }, deps);
+    if (!offerings.complete) {
+      return { ...result, phase: state.phase, finished: false };
+    }
+  }
+
+  if (state.phase === PHASE.FINALIZE) {
+    if (now() > deadlineMs - Math.floor(s.finalizeReserveMs / 2)) {
+      logLine(`${LOG_PREFIX} not enough time left to finalize safely; next slot will do it`);
+      return { ...result, phase: state.phase, finished: false };
+    }
+    result.finalize = await runFinalizePhase(runDate, deps);
+    state = await writeCheckpoint({ ...state, phase: PHASE.DONE, finishedAt: new Date().toISOString(), summary: result.finalize }, deps);
+  }
+
+  const elapsedMs = now() - startedMs;
+  logLine(`${LOG_PREFIX} === ${state.phase} === runDate=${runDate} elapsedMs=${elapsedMs}`);
+  return { ...result, phase: state.phase, finished: state.phase === PHASE.DONE, elapsedMs };
+}
+
+module.exports = {
+  CLIENT_STATUS_LABELS,
+  PHASE,
+  ROW_KIND,
+  TRACKED_COLUMNS,
+  LOG_TABLE_SCHEMA,
+  STAGING_TABLE_SCHEMA,
+  easternDateString,
+  clientStatusLabel,
+  mapNexusClientRow,
+  mapNexusOfferingRow,
+  mapNexusUser,
+  buildFinalizeSql,
+  runNexusClientLogsSync,
+};

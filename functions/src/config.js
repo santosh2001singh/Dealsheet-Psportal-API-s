@@ -317,6 +317,19 @@ const config = {
     maxEventsPerRun: parseInt(process.env.AITA_WEBHOOK_MAX_EVENTS_PER_RUN || "200", 10),
   },
 
+  /**
+   * Nexus client details history (nexusClientLogsService.js): every Nexus client + offering, one
+   * row per change. Weekdays 10:00 ET, resumed at 10:30 / 11:00 / 11:30 until the day's run is done.
+   * concurrency 20 / delay 150ms measured clean (no edge 403s) on 300 offering calls, 2026-12-17.
+   */
+  nexusClientLogs: {
+    datasetId: process.env.NEXUS_CLIENT_LOGS_DATASET || "",
+    tableId: process.env.NEXUS_CLIENT_LOGS_TABLE || "nexus_client_logs",
+    stagingTableId: process.env.NEXUS_CLIENT_LOGS_STAGING_TABLE || "nexus_client_logs_staging",
+    concurrency: parseInt(process.env.NEXUS_CLIENT_LOGS_CONCURRENCY || "20", 10),
+    batchDelayMs: parseInt(process.env.NEXUS_CLIENT_LOGS_BATCH_DELAY_MS || "150", 10),
+  },
+
   peoplestrong: {
     authUrl:
       process.env.PS_AUTH_URL ||
