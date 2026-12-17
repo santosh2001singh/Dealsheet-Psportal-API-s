@@ -16,7 +16,7 @@
  * 9. aitaWebhookSyncTriggerHealth — scheduled AITA candidate webhook (Health STARTED / ENDED /
  *    ENDED<30); aitaWebhookSyncHealth is its HTTP twin (dry_run=true to preview)
  * 10. nexusClientLogsSyncTrigger — scheduled Nexus client details history (nexus_client_logs),
- *     weekdays 10:00 ET + resume slots; nexusClientLogsSync is its HTTP twin
+ *     weekdays 10:00 ET + resume slots (no HTTP twin)
  */
 
 const { onRequest } = require("firebase-functions/v2/https");
@@ -821,32 +821,6 @@ exports.nexusClientLogsSyncTrigger = onSchedule(
       // 25 of the 30 minutes: the rest covers the lock, checkpoint writes and the finalize reserve.
       runNexusClientLogsLocked(label, { budgetMs: (SCHEDULE_TIMEOUT_SEC - 300) * 1000 })
     );
-  }
-);
-
-/**
- * HTTP twin, for the first full load and manual re-runs. Up to 55 minutes in one go.
- * Query: start_new=true restarts today's run from scratch.
- */
-exports.nexusClientLogsSync = onRequest(
-  {
-    region: REGION,
-    timeoutSeconds: HTTP_TIMEOUT_SEC,
-    memory: HTTP_MEMORY,
-  },
-  async (req, res) => {
-    const label = "nexusClientLogsSync";
-    const wallStartMs = Date.now();
-    try {
-      const startNew = String(req.query?.start_new || "").toLowerCase() === "true";
-      const out = await withTimingAsync(label, () =>
-        runNexusClientLogsLocked(label, { budgetMs: (HTTP_TIMEOUT_SEC - 300) * 1000, startNew })
-      );
-      res.status(200).json({ success: true, ...out, executionTimeMs: Date.now() - wallStartMs });
-    } catch (error) {
-      logError(`[${label}] FAILED`, error);
-      res.status(500).json({ success: false, error: error.message, executionTimeMs: Date.now() - wallStartMs });
-    }
   }
 );
 
