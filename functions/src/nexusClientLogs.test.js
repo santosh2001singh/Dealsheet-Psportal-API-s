@@ -147,41 +147,83 @@ test("script variables never share a name with a table column (BigQuery names ar
   for (const name of declared) assert.ok(!columns.has(name), `variable ${name} shadows a column`);
 });
 
-test("a throttled URL is retried on its own; the rest of its wave is not fetched again", async () => {
+const throttle403 = () => new Error("HTTP 403 Forbidden | <!doctype html><title>403</title>403 Forbidden");
+
+function fetchStub(failUntil) {
+  // failUntil: url -> number of calls that 403 before it succeeds
   const calls = [];
-  const retried = [];
-  const out = await fetchMany(["u1", "u2", "u3"], {
-    getNexusAccessToken: async () => "t",
-    nexusGetJson: async (url) => {
-      calls.push(url);
-      if (url === "u2") throw new Error("HTTP 403 <!doctype html>");
-      return { url };
+  const sleeps = [];
+  const seen = {};
+  return {
+    calls,
+    sleeps,
+    deps: {
+      getNexusAccessToken: async () => "t",
+      sleep: async (ms) => sleeps.push(ms),
+      nexusGetJson: async (url) => {
+        calls.push(url);
+        seen[url] = (seen[url] || 0) + 1;
+        if (seen[url] <= (failUntil[url] || 0)) throw throttle403();
+        return { url };
+      },
     },
-    nexusGetJsonWithRetry: async (url) => {
-      retried.push(url);
-      return { url, retried: true };
-    },
-  });
-  assert.deepEqual(calls, ["u1", "u2", "u3"]);
-  assert.deepEqual(retried, ["u2"]);
+  };
+}
+
+test("throttle: cools down, then retries only the URLs that failed", async () => {
+  const { calls, sleeps, deps } = fetchStub({ u2: 1 });
+  const out = await fetchMany(["u1", "u2", "u3"], deps);
+  assert.deepEqual(calls, ["u1", "u2", "u3", "u2"]);
+  assert.ok(sleeps.includes(15000), "cooled down before retrying");
   assert.deepEqual(out.map((r) => r.ok), [true, true, true]);
-  assert.equal(out[1].json.retried, true);
 });
 
-test("a URL that fails its retries too comes back as a failure, not a throw", async () => {
-  const out = await fetchMany(["u1", "u2"], {
+test("throttle: still refused after the cooldown -> stops retrying, returns failures, no throw", async () => {
+  const { calls, deps } = fetchStub({ u1: 9, u2: 9 });
+  const out = await fetchMany(["u1", "u2", "u3"], deps);
+  // u1 retried once and refused again, so u2 is not hammered; both left for the RETRY phase.
+  assert.deepEqual(calls, ["u1", "u2", "u3", "u1"]);
+  assert.deepEqual(out.map((r) => r.ok), [false, false, true]);
+});
+
+test("throttle: concurrency halves for the next waves and climbs back after clean waves", async () => {
+  const urls = Array.from({ length: 15 + 8 + 8 * 20 + 10 }, (_, k) => `u${k}`);
+  const pace = { concurrency: 15, cleanWaves: 0, throttles: 0 };
+  const waveSizes = [];
+  let inWave = 0;
+  const { deps } = fetchStub({ u0: 1 });
+  const getOnce = deps.nexusGetJson;
+  deps.nexusGetJson = async (url) => {
+    inWave++;
+    return getOnce(url);
+  };
+  deps.sleep = async () => {
+    if (inWave) waveSizes.push(inWave);
+    inWave = 0;
+  };
+  await fetchMany(urls, { ...deps, pace });
+  assert.equal(pace.throttles, 1);
+  assert.equal(waveSizes[0], 15);
+  assert.equal(waveSizes[2], 8, "halved after the throttled wave (15 -> 8)");
+  assert.ok(waveSizes.includes(10), "back up by 2 after 20 clean waves");
+});
+
+test("non-transient failure (404) is returned as is, without a cooldown or retry", async () => {
+  const sleeps = [];
+  let calls = 0;
+  const notFound = Object.assign(new Error("HTTP 404"), { response: { status: 404, data: { detail: "Not found." } } });
+  const out = await fetchMany(["u1"], {
     getNexusAccessToken: async () => "t",
-    nexusGetJson: async (url) => {
-      if (url === "u1") throw new Error("403");
-      return {};
-    },
-    nexusGetJsonWithRetry: async () => {
-      throw new Error("still 403");
+    sleep: async (ms) => sleeps.push(ms),
+    nexusGetJson: async () => {
+      calls++;
+      throw notFound;
     },
   });
+  assert.equal(calls, 1);
+  assert.deepEqual(sleeps, []);
   assert.equal(out[0].ok, false);
-  assert.match(String(out[0].error.message), /still 403/);
-  assert.equal(out[1].ok, true);
+  assert.equal(out[0].error, notFound);
 });
 
 test("finalize: a recovered client leaves the excluded list", () => {

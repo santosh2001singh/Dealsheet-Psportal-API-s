@@ -791,8 +791,9 @@ exports.peoplestrongEmployeeDetailsSyncTrigger = onSchedule(
 /**
  * Nexus client details history (nexus_client_logs): every Nexus client + offering, a new row when
  * anything tracked changes. One logical run per weekday: the 10:00 ET slot starts it, and because a
- * full read is ~25-55 min against a 30-min scheduled-function cap, the 10:30 / 11:00 / 11:30 slots
- * resume it from its Firestore checkpoint. Once the day's run is DONE the later slots do nothing.
+ * full read is ~45-90 min (it slows itself down when Nexus's edge throttles) against a 30-min
+ * scheduled-function cap, the half-hourly slots up to 12:30 resume it from its Firestore
+ * checkpoint. Once the day's run is DONE the later slots do nothing.
  */
 const NEXUS_CLIENT_LOGS_LOCK = "nexus-client-logs";
 
@@ -806,7 +807,7 @@ async function runNexusClientLogsLocked(label, opts) {
 
 exports.nexusClientLogsSyncTrigger = onSchedule(
   {
-    schedule: "0,30 10,11 * * 1-5",
+    schedule: "0,30 10-12 * * 1-5",
     timeZone: "America/New_York",
     region: REGION,
     timeoutSeconds: SCHEDULE_TIMEOUT_SEC,

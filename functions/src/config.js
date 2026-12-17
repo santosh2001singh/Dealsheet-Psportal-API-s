@@ -319,10 +319,10 @@ const config = {
 
   /**
    * Nexus client details history (nexusClientLogsService.js): every Nexus client + offering, one
-   * row per change. Weekdays 10:00 ET, resumed at 10:30 / 11:00 / 11:30 until the day's run is done.
+   * row per change. Weekdays 10:00 ET, resumed half-hourly up to 12:30 until the day's run is done.
    * concurrency 20 / delay 150ms was clean on 300 calls from a laptop but drew edge HTML 403s on
-   * ~0.7% of clients in the first live run (2026-12-17), so the default is 15 / 200ms; the RETRY
-   * phase picks up whatever still fails.
+   * ~0.7% of clients in the first live run (2026-12-17), so the default is 15 / 200ms, and the sync
+   * halves it and cools down on a throttle; the RETRY phase picks up whatever still fails.
    */
   nexusClientLogs: {
     datasetId: process.env.NEXUS_CLIENT_LOGS_DATASET || "",

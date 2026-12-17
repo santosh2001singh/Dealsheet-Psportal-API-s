@@ -46,6 +46,7 @@ const {
   getNexusAccessToken,
   nexusGetJson,
   nexusGetJsonWithRetry,
+  isTransientNexusError,
   isNotFoundNexusError,
   sleep,
 } = require("./nexusClient");
@@ -171,6 +172,9 @@ function settings() {
     retryMaxAttempts: s.retryMaxAttempts || 5,
     retryGapMs: s.retryGapMs ?? 1000,
     retryLoadEvery: s.retryLoadEvery || 50,
+    throttleCooldownMs: s.throttleCooldownMs ?? 15000,
+    minConcurrency: s.minConcurrency || 5,
+    rampUpAfterWaves: s.rampUpAfterWaves || 20,
     clientsPerChunk: s.clientsPerChunk || 400,
     finalizeReserveMs: s.finalizeReserveMs || 6 * 60 * 1000,
     missingVerifyCap: s.missingVerifyCap || 300,
@@ -310,39 +314,73 @@ function stagingRow(runDate, kind, loadedAt, fields) {
 // Nexus fetch helpers
 // ---------------------------------------------------------------------------------------------
 
+/** Adaptive pacing shared by every fetchMany call of one phase (see fetchMany). */
+function newPace() {
+  return { concurrency: settings().concurrency, cleanWaves: 0, throttles: 0 };
+}
+
 /**
  * GET many URLs at a bounded concurrency. Never throws for a single URL: each result is
  * { ok: true, json } or { ok: false, error }, so one bad client cannot sink a whole chunk.
  *
- * Each URL in a wave is its own request, so a throttled one does not drag the rest down: only the
- * URLs that failed are retried (with backoff), one at a time. The first version reused
- * nexusFetchAllJson, which throws on the first failure without saying which URLs succeeded, so a
- * single edge 403 re-fetched all 20 URLs of its wave sequentially — twice the load on an endpoint
- * that was already throttling, and the run slowed from ~32s to ~60s per 400 clients.
+ * Nexus's edge answers bursts with HTML 403s and keeps refusing for several seconds: in the first
+ * live runs (2026-12-17) whole waves 403'd and immediate 1s/2s retries of the same URLs failed too,
+ * while the very same URLs worked from a laptop minutes later. So on a transient failure this
+ * backs off instead of hammering: it waits `throttleCooldownMs`, halves the concurrency for the
+ * following waves (never below `minConcurrency`), then retries the failed URLs once each, slowly.
+ * If the edge is still refusing it stops there — those URLs come back failed and the RETRY phase
+ * takes them later. After `rampUpAfterWaves` clean waves the concurrency climbs back by 2.
+ *
+ * A non-transient failure (404, a real JSON 403) is returned as is, without a retry.
  */
 async function fetchMany(urls, deps = {}) {
-  const { concurrency, batchDelayMs } = settings();
+  const s = settings();
+  const pause = deps.sleep || sleep;
   const getToken = deps.getNexusAccessToken || getNexusAccessToken;
   const getOnce = deps.nexusGetJson || nexusGetJson;
-  const getWithRetry = deps.nexusGetJsonWithRetry || nexusGetJsonWithRetry;
+  const isTransient = deps.isTransientNexusError || isTransientNexusError;
+  const pace = deps.pace || newPace();
   const out = new Array(urls.length);
-  for (let i = 0; i < urls.length; i += concurrency) {
-    if (i > 0 && batchDelayMs > 0) await sleep(batchDelayMs);
-    const slice = urls.slice(i, i + concurrency);
+  let i = 0;
+  while (i < urls.length) {
+    if (i > 0 && s.batchDelayMs > 0) await pause(s.batchDelayMs);
+    const slice = urls.slice(i, i + pace.concurrency);
     const token = await getToken();
     const settled = await Promise.all(
       slice.map((url) => getOnce(url, token).then((json) => ({ ok: true, json }), (error) => ({ ok: false, error })))
     );
-    for (let j = 0; j < slice.length; j++) {
-      if (settled[j].ok) {
-        out[i + j] = settled[j];
-        continue;
+    const throttled = [];
+    settled.forEach((r, j) => {
+      out[i + j] = r;
+      if (!r.ok && isTransient(r.error)) throttled.push(i + j);
+    });
+    i += slice.length;
+
+    if (!throttled.length) {
+      pace.cleanWaves++;
+      if (pace.cleanWaves >= s.rampUpAfterWaves && pace.concurrency < s.concurrency) {
+        pace.concurrency = Math.min(s.concurrency, pace.concurrency + 2);
+        pace.cleanWaves = 0;
       }
+      continue;
+    }
+
+    pace.cleanWaves = 0;
+    pace.throttles++;
+    pace.concurrency = Math.max(s.minConcurrency, Math.ceil(pace.concurrency / 2));
+    logLine(
+      `${LOG_PREFIX} throttled: ${throttled.length}/${slice.length} calls failed — cooling down ` +
+        `${s.throttleCooldownMs}ms, concurrency now ${pace.concurrency}`
+    );
+    await pause(s.throttleCooldownMs);
+    for (const k of throttled) {
       try {
-        out[i + j] = { ok: true, json: await getWithRetry(slice[j], await getToken()) };
+        out[k] = { ok: true, json: await getOnce(urls[k], await getToken()) };
       } catch (error) {
-        out[i + j] = { ok: false, error };
+        out[k] = { ok: false, error };
+        if (isTransient(error)) break; // edge still refusing: leave the rest to the RETRY phase
       }
+      if (s.batchDelayMs > 0) await pause(s.batchDelayMs);
     }
   }
   return out;
@@ -446,15 +484,16 @@ async function runOfferingsPhase(runDate, cursor, deadlineMs, deps = {}) {
   let offeringRows = 0;
   let failedClients = 0;
   let lastId = Number(cursor) || 0;
+  const pace = newPace();
   for (let i = 0; i < ids.length; i += s.clientsPerChunk) {
     if (now() >= deadlineMs) {
       logLine(`${LOG_PREFIX} OFFERINGS: time budget reached; resume after client ${lastId} (${ids.length - i} left)`);
-      return { cursor: lastId, complete: false, clientsDone: done, offeringRows, failedClients };
+      return { cursor: lastId, complete: false, clientsDone: done, offeringRows, failedClients, throttles: pace.throttles };
     }
     const chunk = ids.slice(i, i + s.clientsPerChunk);
     const loadedAt = new Date().toISOString();
     const urls = chunk.map((id) => buildUrl(`${base}/api/client-offerings/`, { client_id: id, per_page: 100 }));
-    const results = await fetchMany(urls, deps);
+    const results = await fetchMany(urls, { ...deps, pace });
     const rows = [];
     for (let j = 0; j < chunk.length; j++) {
       const clientId = chunk[j];
@@ -487,9 +526,9 @@ async function runOfferingsPhase(runDate, cursor, deadlineMs, deps = {}) {
     done += chunk.length;
     lastId = chunk[chunk.length - 1];
     if (deps.onChunk) await deps.onChunk(lastId);
-    logLine(`${LOG_PREFIX} OFFERINGS: clients ${done}/${ids.length} offeringRows=${offeringRows} failedClients=${failedClients} cursor=${lastId}`);
+    logLine(`${LOG_PREFIX} OFFERINGS: clients ${done}/${ids.length} offeringRows=${offeringRows} failedClients=${failedClients} throttles=${pace.throttles} concurrency=${pace.concurrency} cursor=${lastId}`);
   }
-  return { cursor: lastId, complete: true, clientsDone: done, offeringRows, failedClients };
+  return { cursor: lastId, complete: true, clientsDone: done, offeringRows, failedClients, throttles: pace.throttles };
 }
 
 /**
