@@ -63,6 +63,30 @@ function mapUsStateCodeToRegion(stateCode) {
 }
 
 /**
+ * CITY_ZIPCODE as the business reads it: "New York City, 10016" (same as the CEIPAL mapping and the
+ * data-team run-rate rows). Until 2026-12-21 the Nexus mapping wrote "10016 New York City".
+ */
+function formatCityZipcode(city, zip) {
+  if (zip && city) return `${city}, ${zip}`;
+  return zip || city || null;
+}
+
+// The old Nexus shape: zip first, then city. Zips Nexus actually sends: US 5-digit (+4), US with the
+// leading zero dropped ("8629 Trenton"), Canadian postal codes with or without the space, "Unknown".
+// 4+ digits only, so a zip-less Canadian city like "100 Mile House" is never split.
+const ZIP_FIRST_CITY_ZIPCODE_RE = /^(\d{4,5}(?:-\d{4})?|[A-Za-z]\d[A-Za-z] ?\d[A-Za-z]\d|Unknown)\s+(\S.*)$/;
+
+/**
+ * "10016 New York City" → "New York City, 10016"; any other value comes back unchanged. Used when
+ * comparing, so a stored row in the old shape is not seen as a client change (no new update row).
+ */
+function canonicalCityZipcode(value) {
+  if (typeof value !== "string") return value;
+  const m = ZIP_FIRST_CITY_ZIPCODE_RE.exec(value.trim());
+  return m ? formatCityZipcode(m[2].trim(), m[1]) : value;
+}
+
+/**
  * Map client data to BigQuery schema
  */
 function mapClientToBq(client, parentClientName) {
@@ -70,12 +94,9 @@ function mapClientToBq(client, parentClientName) {
   const zd = client.zipcode_data;
   const zip = (zd?.zipcode ?? "").toString().trim();
   const city = (zd?.city ?? "").toString().trim();
-  
-  let cityZipcode = null;
-  if (zip && city) cityZipcode = `${zip} ${city}`;
-  else if (zip) cityZipcode = zip;
-  else if (city) cityZipcode = city;
-  
+
+  const cityZipcode = formatCityZipcode(city, zip);
+
   const stateCode = (zd?.state_code ?? "").toString().trim() || null;
   const region = mapUsStateCodeToRegion(stateCode);
   const facilityName =
@@ -2186,6 +2207,8 @@ module.exports = {
   trimContactValue,
   mapUsStateCodeToRegion,
   mapClientToBq,
+  formatCityZipcode,
+  canonicalCityZipcode,
   mapDealSheetCandidateToBq,
   mapDealSheetDetailToBq,
   formatBillableOrientationPercent,

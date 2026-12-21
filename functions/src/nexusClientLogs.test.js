@@ -40,7 +40,7 @@ test("client row uses the deal sheet's client columns and logic", () => {
   assert.deepEqual(mapNexusClientRow(CLIENT), {
     CLIENT_ID: 3918220,
     FACILITY_NAME: "Federal Correctional Complex Yazoo City",
-    CITY_ZIPCODE: "39194 Yazoo City",
+    CITY_ZIPCODE: "Yazoo City, 39194",
     CLIENT_STATE: "MS",
     REGION: "South East",
     NEXUS_PARENT_CLIENT_ID: 3917639,

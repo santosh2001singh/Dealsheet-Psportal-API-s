@@ -41,6 +41,7 @@ const {
   applyEndedPlacementStatusByInitialStart,
   applyFtPaymentTerms,
   applyFtNewHireDateOnFirstInsert,
+  canonicalCityZipcode,
 } = require("./columnMappings");
 const {
   isCynetHealthCanadaRecruiter,
@@ -1136,6 +1137,14 @@ function shouldSkipDomainExcludedApiOwnedColumn(row, key) {
   return false;
 }
 
+/**
+ * CITY_ZIPCODE changed shape on 2026-12-21 ("10016 New York City" → "New York City, 10016"): both
+ * shapes compare equal, so the format change alone never appends a new update row.
+ */
+function compareValueForApiOwnedColumn(key, value) {
+  return key === "CITY_ZIPCODE" ? canonicalCityZipcode(value) : value;
+}
+
 function hasBusinessColumnChanges(incomingRow, existingRow, ignoreFieldsSet) {
   if (!existingRow) return true;
   // NL: a defaulted per diem yields to the stored (possibly hand-edited) one before comparing.
@@ -1152,8 +1161,8 @@ function hasBusinessColumnChanges(incomingRow, existingRow, ignoreFieldsSet) {
     // CANDIDATE_STATUS / PROVIDER_TYPE alone never append; they ride along with a real change.
     if (PASSIVE_API_OWNED_COLUMNS.has(key)) continue;
     if (shouldSkipDomainExcludedApiOwnedColumn(incomingRow, key)) continue;
-    const incomingVal = normalizeForCompare(incomingRow?.[key]);
-    const existingVal = normalizeForCompare(existingRow?.[key]);
+    const incomingVal = normalizeForCompare(compareValueForApiOwnedColumn(key, incomingRow?.[key]));
+    const existingVal = normalizeForCompare(compareValueForApiOwnedColumn(key, existingRow?.[key]));
     // CONTRACT_ID is a Cynet-internal identity resolved INSIDE the insert pipeline (reused from the
     // existing row), so a freshly-enriched incoming row still has it null at compare time. Treat
     // "incoming null vs baseline populated" as unchanged — otherwise every update refresh sees a
@@ -10497,6 +10506,7 @@ module.exports = {
   deleteActiveRowsMatchedInEnded,
   normalizeForCompare,
   hasBusinessColumnChanges,
+  compareValueForApiOwnedColumn,
   resolveFirstInsertPlacementAllowlist,
   placementStatusAllowsFirstInsert,
   buildDealSheetPlacementCompositeKey,

@@ -65,6 +65,7 @@ const {
   backfillExtensionParentInheritForDealSheets,
   finalizeDealSheetRowForResponse,
   hasBusinessColumnChanges,
+  compareValueForApiOwnedColumn,
   hasLiveTentativeEndDateChange,
   applyDidNotAcceptDateOverridesForRow,
   applyDidNotAcceptStartEndFreeze,
@@ -885,8 +886,8 @@ function computeChangedFields(incomingRow, existingRow, ignoreFields) {
     // Mirror hasBusinessColumnChanges: passive columns never count as a change on their own.
     if (PASSIVE_API_OWNED_COLUMNS.has(key)) continue;
     if (shouldSkipDomainExcludedApiOwnedColumn(incomingRow, key)) continue;
-    const nextVal = normalizeForCompare(incomingRow?.[key]);
-    const prevVal = normalizeForCompare(existingRow?.[key]);
+    const nextVal = normalizeForCompare(compareValueForApiOwnedColumn(key, incomingRow?.[key]));
+    const prevVal = normalizeForCompare(compareValueForApiOwnedColumn(key, existingRow?.[key]));
     // Mirror hasBusinessColumnChanges: CONTRACT_ID is resolved inside the insert pipeline (reused
     // from the existing row), so incoming-null vs baseline-populated is not a real change.
     if (key === "CONTRACT_ID" && nextVal == null && prevVal != null) continue;

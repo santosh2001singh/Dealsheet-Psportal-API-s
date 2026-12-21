@@ -255,7 +255,7 @@ test("embedded client maps identically to the /api/clients/ payload (Sanford)", 
   const mapped = mapClientToBq(sanfordEmbeddedClient, "Sanford Health");
   assert.deepEqual(mapped, {
     FACILITY_NAME: "Sanford Broadway Medical Center",
-    CITY_ZIPCODE: "58102 Fargo",
+    CITY_ZIPCODE: "Fargo, 58102",
     CLIENT_STATE: "ND",
     REGION: "Mid West",
     NEXUS_PARENT_CLIENT_ID: 2286407,
