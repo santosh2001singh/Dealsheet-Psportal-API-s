@@ -277,6 +277,29 @@ test("contract lookup: a DEAL must start strictly before the extension; a prior 
   assert.ok(!/d\.START_DATE <= ext\.start_date/.test(sql), "the same-day DEAL arm must not come back");
 });
 
+// Kim Reasons (CANDIDATE_ID 20537925, Dec 2026): her chain CHC20863 is EXTENSION rows only, so the
+// Retracted rebook DEAL 1469410 (CHC23713) was the one DEAL the lookup could reach, and extensions
+// 1470519, 1474420 and 1478087 each took CHC23713.
+for (const includeExtensionSource of [false, true]) {
+  test(`contract lookup (includeExtensionSource=${includeExtensionSource}): a never-worked DEAL is no source`, async () => {
+    const [sql] = await captureSql(() =>
+      fetchContractIdsForExtensions(
+        [{ placementId: 1478087, candidateNexusId: 20537925, candidateEmail: "kimeagle@hotmail.com", phoneNumber: "", clientId: 3639274, startDate: "2026-12-27" }],
+        { tableId: "cynet_health_deal_sheet", includeExtensionSource }
+      )
+    );
+    for (const status of ["RETRACTED", "WITHDRAWN", "DID NOT START", "DID NOT ACCEPT"]) {
+      assert.ok(sql.includes(`'${status}'`), `${status} must be excluded`);
+    }
+    // Judged on the placement's LATEST version: older versions of a Retracted DEAL say BOOKED.
+    assert.match(sql, /FIRST_VALUE\(UPPER\(TRIM\(PLACEMENT_STATUS\)\)\) OVER \(\s*PARTITION BY DEAL_SHEET_ID, PLACEMENT_ID\s*ORDER BY LAST_UPDATED DESC/);
+    // Only DEAL rows are filtered: an EXTENSION of the chain keeps its id whatever its status.
+    assert.match(sql, /NOT \(deal_type_norm = 'DEAL'\s*AND COALESCE\(latest_status_norm, ''\) IN \(/);
+    // The status filter reads the whole placement history, so CONTRACT_ID IS NOT NULL is applied after it.
+    assert.match(sql, /FROM source_rows\s*WHERE CONTRACT_ID IS NOT NULL/);
+  });
+}
+
 test("parent-DEAL tier: the parent started strictly before the extension", async () => {
   const [sql] = await captureSql(() =>
     fetchExtensionParentDealInheritByPlacementId([UNRESOLVED_EXTENSION_ROW], { tableId: "cynet_health_deal_sheet" })

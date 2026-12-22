@@ -4042,7 +4042,19 @@ async function fetchEmployeeDirectoryByEmails(emails, options = {}) {
 }
 
 /**
+ * DEAL placement statuses (upper-cased) for an assignment that never ran, so the DEAL cannot be the
+ * contract an EXTENSION continues. See fetchContractIdsForExtensions.
+ */
+const NEVER_WORKED_DEAL_PLACEMENT_STATUSES = Object.freeze([
+  "RETRACTED",
+  "WITHDRAWN",
+  "DID NOT START",
+  "DID NOT ACCEPT",
+]);
+
+/**
  * For EXTENSION rows, find original DEAL CONTRACT_ID across active tables.
+ * DEALs whose latest status is in NEVER_WORKED_DEAL_PLACEMENT_STATUSES are never a source.
  * @param {Array<{placementId: number, candidateNexusId: number, candidateEmail?: string|null, phoneNumber?: string|null, clientId: number, startDate?: *}>} extensionRows
  * @param {object} [options]
  * @param {boolean} [options.includeExtensionSource] - when true, also treat prior EXTENSION rows
@@ -4063,7 +4075,15 @@ async function fetchContractIdsForExtensions(extensionRows, options = {}) {
     typeof options.tableId === "string" && options.tableId.trim() !== ""
       ? options.tableId.trim()
       : "";
-  const unionSql = buildActiveDealSheetsUnionSql(datasetId, tableId || undefined);
+  // PLACEMENT_STATUS + LAST_UPDATED: the never-worked DEAL filter below reads the placement's
+  // latest status.
+  const unionSql = buildActiveDealSheetsUnionSql(datasetId, tableId || undefined, [
+    "PLACEMENT_STATUS",
+    "LAST_UPDATED",
+  ]);
+  const neverWorkedStatusList = [...NEVER_WORKED_DEAL_PLACEMENT_STATUSES]
+    .map((s) => `'${escapeSqlString(s)}'`)
+    .join(", ");
   const chunkSize = 100;
 
   for (let i = 0; i < extensionRows.length; i += chunkSize) {
@@ -4105,7 +4125,7 @@ async function fetchContractIdsForExtensions(extensionRows, options = {}) {
       WITH extensions AS (
         SELECT * FROM UNNEST([${structLiterals.join(", ")}])
       ),
-      deals AS (
+      source_rows AS (
         SELECT
           CONTRACT_ID,
           CANDIDATE_ID,
@@ -4114,12 +4134,31 @@ async function fetchContractIdsForExtensions(extensionRows, options = {}) {
           CLIENT_ID,
           START_DATE,
           EDIT_DATE,
-          UPPER(TRIM(DEAL_TYPE)) AS deal_type_norm
+          UPPER(TRIM(DEAL_TYPE)) AS deal_type_norm,
+          -- Status of the placement's LATEST version: older versions of a Retracted DEAL still say
+          -- BOOKED / STARTED, so a per-row status check would let them through.
+          FIRST_VALUE(UPPER(TRIM(PLACEMENT_STATUS))) OVER (
+            PARTITION BY DEAL_SHEET_ID, PLACEMENT_ID
+            ORDER BY LAST_UPDATED DESC NULLS LAST
+          ) AS latest_status_norm
         FROM (${unionSql})
         WHERE ${options.includeExtensionSource === true
           ? "UPPER(TRIM(DEAL_TYPE)) IN ('DEAL', 'EXTENSION')"
           : "UPPER(TRIM(DEAL_TYPE)) = 'DEAL'"}
-          AND CONTRACT_ID IS NOT NULL
+      ),
+      deals AS (
+        SELECT * EXCEPT(latest_status_norm)
+        FROM source_rows
+        WHERE CONTRACT_ID IS NOT NULL
+          -- A DEAL that never ran (Retracted / Withdrawn / DID NOT START / DID NOT ACCEPT) has no
+          -- contract to extend. Live case (Kim Reasons, CANDIDATE_ID 20537925, Dec 2026): her chain
+          -- CHC20863 is EXTENSION rows only, so Retracted rebook DEAL 1469410 was the one DEAL the
+          -- lookup could reach, and extensions 1470519, 1474420 and 1478087 each took its CHC23713.
+          -- With it excluded the extension falls through to the run-rate window match
+          -- (allocateContractIdsForInsertableRows), which places it on CHC20863. EXTENSION rows keep
+          -- their status-blind match: a DID NOT START extension still belongs to its chain.
+          AND NOT (deal_type_norm = 'DEAL'
+                   AND COALESCE(latest_status_norm, '') IN (${neverWorkedStatusList}))
       ),
       joined AS (
         SELECT
