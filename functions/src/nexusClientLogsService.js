@@ -3,8 +3,11 @@
  *
  * WHAT IT STORES
  * One row per client OFFERING (a client with no offering gets one row with the offering columns
- * blank), carrying the client fields the deal sheet already brings, the offering's MSP / type, the
- * client status and division, and the offering's three sales reps (id + name + email). Every Nexus
+ * blank), carrying the client fields the deal sheet already brings, the client's address and created
+ * date (and its parent's), the client status and division, the offering's MSP / VMS / MSP fee /
+ * type of client (LINE_OF_BUSINESS) / contract start + end / work week, and the offering's three
+ * sales reps (id + name + email). Client payment terms are not in the Nexus API (checked 2026-12-23:
+ * the offering only carries a client_billing_details id, with no endpoint behind it). Every Nexus
  * client is covered — ACTIVE, PROSPECT, PENDING, INACTIVE, ON HOLD — not only deal-sheet clients.
  *
  * HISTORY, NOT OVERWRITE
@@ -85,6 +88,8 @@ const CLIENT_COLUMNS = Object.freeze([
   { name: "CLIENT_STATUS_ID", type: "INT64" },
   { name: "CLIENT_STATUS", type: "STRING" },
   { name: "PRIMARY_DIVISION", type: "STRING" },
+  { name: "CLIENT_ADDRESS", type: "STRING" },
+  { name: "CLIENT_CREATED_DATE", type: "DATE" },
 ]);
 
 /** Columns that come from the client offering. */
@@ -98,6 +103,37 @@ const OFFERING_COLUMNS = Object.freeze([
   { name: "SALES_REP_ID", type: "INT64" },
   { name: "SECONDARY_SALES_REP_ID", type: "INT64" },
   { name: "PERMANENT_SALES_REP_ID", type: "INT64" },
+  { name: "VMS_NAME", type: "STRING" },
+  { name: "MSP_FEE", type: "NUMERIC" },
+  { name: "CLIENT_START_DATE", type: "DATE" },
+  { name: "CLIENT_END_DATE", type: "DATE" },
+  { name: "WORK_WEEK", type: "STRING" },
+]);
+
+/** Built by the finalize SQL from other staged rows (the parent client's own CLIENT row). */
+const DERIVED_COLUMNS = Object.freeze([
+  { name: "PARENT_CLIENT_CREATED_DATE", type: "DATE" },
+]);
+
+/**
+ * Column-set version. Columns added after the table already held history start NULL on every
+ * current row, so the first finalize that knows them would see "NULL -> value" on every key and
+ * open ~170k UPDATED rows that are not Nexus changes. Instead, the first finalize at a new version
+ * writes these columns into the current rows in place, then diffs. LINE_OF_BUSINESS is here because
+ * its meaning changed (it held the MSP name; it is now the offering's type of client).
+ * The checkpoint remembers the version that was seeded.
+ */
+const COLUMNS_VERSION = 2;
+const SEED_COLUMNS = Object.freeze([
+  "CLIENT_ADDRESS",
+  "CLIENT_CREATED_DATE",
+  "PARENT_CLIENT_CREATED_DATE",
+  "VMS_NAME",
+  "MSP_FEE",
+  "CLIENT_START_DATE",
+  "CLIENT_END_DATE",
+  "WORK_WEEK",
+  "LINE_OF_BUSINESS",
 ]);
 
 /** Offering rep id column -> the prefix of its _NAME / _EMAIL columns. */
@@ -108,7 +144,9 @@ const REP_ID_COLUMNS = Object.freeze({
 });
 
 /** A change in any of these opens a new history row. Rep names / emails are deliberately absent. */
-const TRACKED_COLUMNS = Object.freeze([...CLIENT_COLUMNS, ...OFFERING_COLUMNS].map((c) => c.name));
+const TRACKED_COLUMNS = Object.freeze(
+  [...CLIENT_COLUMNS, ...OFFERING_COLUMNS, ...DERIVED_COLUMNS].map((c) => c.name)
+);
 
 /** Final table, in column order. */
 const LOG_TABLE_SCHEMA = Object.freeze([
@@ -145,6 +183,15 @@ const LOG_TABLE_SCHEMA = Object.freeze([
   { name: "PERMANENT_SALES_REP_NAME", type: "STRING" },
   { name: "PERMANENT_SALES_REP_EMAIL", type: "STRING" },
   { name: "SYNC_TIMESTAMP", type: "TIMESTAMP" },
+  // Added 2026-12-23 (ALTER TABLE ADD COLUMN appends, so they sit after SYNC_TIMESTAMP).
+  { name: "CLIENT_ADDRESS", type: "STRING" },
+  { name: "CLIENT_CREATED_DATE", type: "DATE" },
+  { name: "PARENT_CLIENT_CREATED_DATE", type: "DATE" },
+  { name: "VMS_NAME", type: "STRING" },
+  { name: "MSP_FEE", type: "NUMERIC" },
+  { name: "CLIENT_START_DATE", type: "DATE" },
+  { name: "CLIENT_END_DATE", type: "DATE" },
+  { name: "WORK_WEEK", type: "STRING" },
 ]);
 
 /** Staging table: one day's raw snapshot, between invocations. */
@@ -200,6 +247,27 @@ function toStrOrNull(v) {
   return s === "" ? null : s;
 }
 
+/** "2024-06-12" or "2024-06-12T21:51:53Z" -> "2024-06-12" (the UTC date, as Nexus stores it). */
+function toDateOrNull(v) {
+  const s = toStrOrNull(v);
+  if (!s) return null;
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(s);
+  return m ? m[1] : null;
+}
+
+/** "3.00" -> "3.00"; anything that is not a number -> null. Kept as a string so NUMERIC stays exact. */
+function toDecimalOrNull(v) {
+  const s = toStrOrNull(v);
+  if (!s || !Number.isFinite(Number(s))) return null;
+  return s;
+}
+
+/** address_1 + address_2 in one line; blank parts dropped. */
+function joinAddress(client) {
+  const parts = [client?.address_1, client?.address_2].map(toStrOrNull).filter(Boolean);
+  return parts.length ? parts.join(", ") : null;
+}
+
 /** YYYY-MM-DD in America/New_York — the business day the run belongs to. */
 function easternDateString(nowMs = Date.now()) {
   return new Intl.DateTimeFormat("en-CA", {
@@ -233,23 +301,36 @@ function mapNexusClientRow(client) {
     CLIENT_STATUS_ID: statusId,
     CLIENT_STATUS: clientStatusLabel(statusId),
     PRIMARY_DIVISION: toStrOrNull(client?.primary_division?.name),
+    CLIENT_ADDRESS: joinAddress(client),
+    CLIENT_CREATED_DATE: toDateOrNull(client?.created_date),
   };
 }
 
-/** Client offering -> OFFERING_COLUMNS (MSP via the deal sheet's mapMspFromClientOfferingRow). */
+/**
+ * Client offering -> OFFERING_COLUMNS (MSP via the deal sheet's mapMspFromClientOfferingRow).
+ * LINE_OF_BUSINESS is the offering's type of client (client_setting_type: VMS / Direct / ...), not
+ * the MSP name the deal sheet's mapper calls line of business — MSP_NAME already holds that.
+ * MSP_FEE is Nexus's vms_fee; CLIENT_START_DATE / CLIENT_END_DATE are the offering's contract dates.
+ */
 function mapNexusOfferingRow(offering) {
   const msp = mapMspFromClientOfferingRow(offering);
+  const clientType = toStrOrNull(offering?.client_setting_type?.value);
   return {
     OFFERING_ROW_ID: toIntOrNull(offering?.id),
     OFFERING: toStrOrNull(offering?.offering),
     SUB_OFFERING: toStrOrNull(offering?.sub_offering),
     MSP_ID: msp.MSP_ID ?? null,
     MSP_NAME: msp.MSP_NAME ?? null,
-    LINE_OF_BUSINESS: msp.LINE_OF_BUSINESS ?? null,
-    CLIENT_TYPE: toStrOrNull(offering?.client_setting_type?.value),
+    LINE_OF_BUSINESS: clientType,
+    CLIENT_TYPE: clientType,
     SALES_REP_ID: toIntOrNull(offering?.sales_rep),
     SECONDARY_SALES_REP_ID: toIntOrNull(offering?.secondary_sales_rep),
     PERMANENT_SALES_REP_ID: toIntOrNull(offering?.permanent_sales_rep),
+    VMS_NAME: toStrOrNull(offering?.vms_name),
+    MSP_FEE: toDecimalOrNull(offering?.vms_fee),
+    CLIENT_START_DATE: toDateOrNull(offering?.contract_date),
+    CLIENT_END_DATE: toDateOrNull(offering?.contract_expiration_date),
+    WORK_WEEK: toStrOrNull(offering?.work_week),
   };
 }
 
@@ -627,8 +708,12 @@ function sqlStr(v) {
  * The diff, as one BigQuery script: build the snapshot from staging, compare it with the current
  * history rows, then close / insert in a single transaction. Re-running it for the same date is a
  * no-op, because the second pass finds the history already equal to the snapshot.
+ *
+ * @param {object} [opts]
+ * @param {string[]} [opts.seedColumns] - columns to copy from the snapshot into the matching current
+ *   rows in place before the diff (see COLUMNS_VERSION), so they never count as a change
  */
-function buildFinalizeSql(runDate, users, syncTimestampIso) {
+function buildFinalizeSql(runDate, users, syncTimestampIso, opts = {}) {
   const s = settings();
   const logTable = fqn(s.datasetId, s.tableId);
   const stagingTable = fqn(s.datasetId, s.stagingTableId);
@@ -639,6 +724,7 @@ function buildFinalizeSql(runDate, users, syncTimestampIso) {
     ? `[${userStructs.join(",\n      ")}]`
     : "ARRAY<STRUCT<ID INT64, NAME STRING, EMAIL STRING>>[]";
 
+  const seedColumns = opts.seedColumns || [];
   const clientCols = CLIENT_COLUMNS.map((c) => c.name);
   const offeringCols = OFFERING_COLUMNS.map((c) => c.name);
   const repJoins = Object.entries(REP_ID_COLUMNS).map(
@@ -709,9 +795,11 @@ SELECT
   o.OFFERING_ROW_ID,
   ${clientCols.map((c) => `cl.${c}`).join(",\n  ")},
   ${offeringCols.map((c) => `o.${c}`).join(",\n  ")},
+  p.CLIENT_CREATED_DATE AS PARENT_CLIENT_CREATED_DATE,
   ${repSelects.join(",\n  ")}
 FROM clients cl
 LEFT JOIN offerings o ON o.CLIENT_ID = cl.CLIENT_ID
+LEFT JOIN clients p ON p.CLIENT_ID = cl.NEXUS_PARENT_CLIENT_ID
 ${repJoins.join("\n")}
 WHERE cl.CLIENT_ID NOT IN (SELECT CLIENT_ID FROM failed);
 
@@ -722,7 +810,16 @@ EXCEPT DISTINCT
 SELECT DISTINCT CLIENT_ID FROM ${stagingTable}
 WHERE RUN_DATE = v_run_date AND ROW_KIND = '${ROW_KIND.RECOVERED}';
 
-CREATE TEMP TABLE cur AS
+${seedColumns.length ? `-- One-time seed of newly added / redefined columns (COLUMNS_VERSION): written in place, no history.
+UPDATE ${logTable} t
+SET ${seedColumns.map((col) => `${col} = s.${col}`).join(",\n    ")}
+FROM snap s
+WHERE t.IS_CURRENT
+  AND t.ACTIVITY_TYPE != 'REMOVED'
+  AND t.CLIENT_ID = s.CLIENT_ID
+  AND IFNULL(t.OFFERING_ROW_ID, -1) = IFNULL(s.OFFERING_ROW_ID, -1);
+
+` : ""}CREATE TEMP TABLE cur AS
 SELECT * FROM ${logTable} WHERE IS_CURRENT;
 
 CREATE TEMP TABLE changes AS
@@ -781,9 +878,12 @@ SELECT
 `;
 }
 
-async function runFinalizePhase(runDate, deps = {}) {
+async function runFinalizePhase(runDate, deps = {}, opts = {}) {
   const users = await resolveRepUsers(runDate, deps);
-  const sql = buildFinalizeSql(runDate, users, new Date().toISOString());
+  if (opts.seedColumns?.length) {
+    logLine(`${LOG_PREFIX} FINALIZE: seeding ${opts.seedColumns.join(", ")} into current rows (column set v${COLUMNS_VERSION})`);
+  }
+  const sql = buildFinalizeSql(runDate, users, new Date().toISOString(), opts);
   const rows = await query(sql, deps);
   const summary = rows?.[0] || {};
   logLine(`${LOG_PREFIX} FINALIZE: ${JSON.stringify(summary)}`);
@@ -833,8 +933,14 @@ async function runNexusClientLogsSync(opts = {}, deps = {}) {
     logLine(`${LOG_PREFIX} run for ${runDate} already DONE — nothing to do`);
     return { runDate, phase: PHASE.DONE, skipped: true };
   }
-  if (!sameDay || opts.startNew) {
-    if (opts.allowStart === false) {
+  // A run half-staged by code with an older column set has staging rows without the new columns:
+  // finishing it would seed / diff blanks. Start it over instead (only happens on a mid-run deploy).
+  const staleColumns = sameDay && state.phase !== PHASE.DONE && (state.runColumnsVersion || 1) !== COLUMNS_VERSION;
+  if (staleColumns) {
+    logLine(`${LOG_PREFIX} run for ${runDate} was staged with column set v${state.runColumnsVersion || 1}; restarting at v${COLUMNS_VERSION}`);
+  }
+  if (!sameDay || opts.startNew || staleColumns) {
+    if (opts.allowStart === false && !staleColumns) {
       logLine(`${LOG_PREFIX} no run in progress for ${runDate} and allowStart=false — nothing to do`);
       return { runDate, skipped: true };
     }
@@ -845,7 +951,14 @@ async function runNexusClientLogsSync(opts = {}, deps = {}) {
           OR RUN_DATE < DATE_SUB(DATE '${runDate}', INTERVAL ${Number(s.stagingKeepDays)} DAY)`,
       deps
     );
-    state = await writeCheckpoint({ runDate, phase: PHASE.CLIENTS, cursor: 0, startedAt: new Date(startedMs).toISOString() }, deps);
+    state = await writeCheckpoint({
+      runDate,
+      phase: PHASE.CLIENTS,
+      cursor: 0,
+      startedAt: new Date(startedMs).toISOString(),
+      columnsVersion: state?.columnsVersion || 1,
+      runColumnsVersion: COLUMNS_VERSION,
+    }, deps);
   }
 
   const result = { runDate };
@@ -900,8 +1013,15 @@ async function runNexusClientLogsSync(opts = {}, deps = {}) {
       logLine(`${LOG_PREFIX} not enough time left to finalize safely; next slot will do it`);
       return { ...result, phase: state.phase, finished: false };
     }
-    result.finalize = await runFinalizePhase(runDate, deps);
-    state = await writeCheckpoint({ ...state, phase: PHASE.DONE, finishedAt: new Date().toISOString(), summary: result.finalize }, deps);
+    const seed = (state.columnsVersion || 1) < COLUMNS_VERSION;
+    result.finalize = await runFinalizePhase(runDate, deps, { seedColumns: seed ? SEED_COLUMNS : [] });
+    state = await writeCheckpoint({
+      ...state,
+      phase: PHASE.DONE,
+      finishedAt: new Date().toISOString(),
+      summary: result.finalize,
+      columnsVersion: COLUMNS_VERSION,
+    }, deps);
   }
 
   const elapsedMs = now() - startedMs;
@@ -914,6 +1034,8 @@ module.exports = {
   PHASE,
   ROW_KIND,
   TRACKED_COLUMNS,
+  COLUMNS_VERSION,
+  SEED_COLUMNS,
   LOG_TABLE_SCHEMA,
   STAGING_TABLE_SCHEMA,
   easternDateString,
