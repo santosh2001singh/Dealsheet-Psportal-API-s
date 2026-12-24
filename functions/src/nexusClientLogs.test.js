@@ -56,7 +56,6 @@ test("client row uses the deal sheet's client columns and logic", () => {
   assert.deepEqual(mapNexusClientRow(CLIENT), {
     CLIENT_ID: 3918220,
     FACILITY_NAME: "Federal Correctional Complex Yazoo City",
-    CITY_ZIPCODE: "Yazoo City, 39194",
     CLIENT_STATE: "MS",
     REGION: "South East",
     NEXUS_PARENT_CLIENT_ID: 3917639,
@@ -156,8 +155,11 @@ test("rep names and emails never open a new history row", () => {
   assert.ok(!TRACKED_COLUMNS.includes("SALES_REP_NAME"));
 });
 
-test("history table has the 52 columns; staging carries every tracked column but the derived one", () => {
-  assert.equal(LOG_TABLE_SCHEMA.length, 52);
+test("history table has the 51 columns; staging carries every tracked column but the derived one", () => {
+  assert.equal(LOG_TABLE_SCHEMA.length, 51);
+  // CITY / ZIPCODE replace the deal sheet's combined column here (2026-12-24).
+  assert.ok(!LOG_TABLE_SCHEMA.some((c) => c.name === "CITY_ZIPCODE"));
+  assert.ok(!STAGING_TABLE_SCHEMA.some((c) => c.name === "CITY_ZIPCODE"));
   const history = new Set(LOG_TABLE_SCHEMA.map((c) => c.name));
   const staging = new Set(STAGING_TABLE_SCHEMA.map((c) => c.name));
   for (const col of TRACKED_COLUMNS) {

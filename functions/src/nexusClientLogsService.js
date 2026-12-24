@@ -95,10 +95,13 @@ const CONTACT_ROW_KIND = Object.freeze({ CONTACT: "CONTACT", OK: "OK", FAILED: "
 /** org_client_contact_status ids. Nexus has no endpoint for this master; 46 is what the UI shows as Active. */
 const CONTACT_STATUS_LABELS = Object.freeze({ 46: "Active" });
 
-/** Columns that come from the client record (same names + logic as the deal sheet). */
+/**
+ * Columns that come from the client record (same names + logic as the deal sheet). The deal sheet's
+ * combined CITY_ZIPCODE is not stored here: CITY and ZIPCODE are separate columns (user, 2026-12-24;
+ * the history's CITY_ZIPCODE values were split into them before the column was dropped).
+ */
 const CLIENT_COLUMNS = Object.freeze([
   { name: "FACILITY_NAME", type: "STRING" },
-  { name: "CITY_ZIPCODE", type: "STRING" },
   { name: "CLIENT_STATE", type: "STRING" },
   { name: "REGION", type: "STRING" },
   { name: "NEXUS_PARENT_CLIENT_ID", type: "INT64" },
@@ -212,7 +215,6 @@ const LOG_TABLE_SCHEMA = Object.freeze([
   { name: "END_DATE", type: "DATE" },
   { name: "IS_CURRENT", type: "BOOL" },
   { name: "FACILITY_NAME", type: "STRING" },
-  { name: "CITY_ZIPCODE", type: "STRING" },
   { name: "CLIENT_STATE", type: "STRING" },
   { name: "REGION", type: "STRING" },
   { name: "NEXUS_PARENT_CLIENT_ID", type: "INT64" },
@@ -399,7 +401,6 @@ function mapNexusClientRow(client) {
   return {
     CLIENT_ID: toIntOrNull(client?.id),
     FACILITY_NAME: toStrOrNull(base.FACILITY_NAME),
-    CITY_ZIPCODE: base.CITY_ZIPCODE ?? null,
     CLIENT_STATE: base.CLIENT_STATE ?? null,
     REGION: base.REGION ?? null,
     NEXUS_PARENT_CLIENT_ID: base.NEXUS_PARENT_CLIENT_ID ?? null,
@@ -411,7 +412,7 @@ function mapNexusClientRow(client) {
     CLIENT_CREATED_DATE: toDateOrNull(client?.created_date),
     ADDRESS_LINE_1: toStrOrNull(client?.address_1),
     ADDRESS_LINE_2: toStrOrNull(client?.address_2),
-    // Same source as CITY_ZIPCODE (zipcode_data); the client's own city / zip are almost always blank.
+    // zipcode_data, as the deal sheet's CITY_ZIPCODE; the client's own city / zip are almost always blank.
     CITY: toStrOrNull(client?.zipcode_data?.city) ?? toStrOrNull(client?.city),
     ZIPCODE: toStrOrNull(client?.zipcode_data?.zipcode) ?? toStrOrNull(client?.zip),
     COUNTRY: toStrOrNull(client?.zipcode_data?.iso_country_code),
