@@ -319,7 +319,8 @@ const config = {
 
   /**
    * Nexus client details history (nexusClientLogsService.js): every Nexus client + offering, one
-   * row per change. Weekdays 10:00 ET, resumed half-hourly up to 12:30 until the day's run is done.
+   * row per change, then each client's current contacts. Weekdays 10:00 ET, resumed half-hourly up to
+   * 13:30 until the day's run is done.
    * concurrency 20 / delay 150ms was clean on 300 calls from a laptop but drew edge HTML 403s on
    * ~0.7% of clients in the first live run (2026-12-17), so the default is 15 / 200ms, and the sync
    * halves it and cools down on a throttle; the RETRY phase picks up whatever still fails.
@@ -328,6 +329,8 @@ const config = {
     datasetId: process.env.NEXUS_CLIENT_LOGS_DATASET || "",
     tableId: process.env.NEXUS_CLIENT_LOGS_TABLE || "nexus_client_logs",
     stagingTableId: process.env.NEXUS_CLIENT_LOGS_STAGING_TABLE || "nexus_client_logs_staging",
+    contactsTableId: process.env.NEXUS_CLIENT_CONTACTS_TABLE || "nexus_client_contacts",
+    contactsStagingTableId: process.env.NEXUS_CLIENT_CONTACTS_STAGING_TABLE || "nexus_client_contacts_staging",
     concurrency: parseInt(process.env.NEXUS_CLIENT_LOGS_CONCURRENCY || "15", 10),
     batchDelayMs: parseInt(process.env.NEXUS_CLIENT_LOGS_BATCH_DELAY_MS || "200", 10),
   },

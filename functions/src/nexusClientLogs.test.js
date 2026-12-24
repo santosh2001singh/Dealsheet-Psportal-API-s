@@ -3,10 +3,16 @@ const assert = require("node:assert/strict");
 
 const {
   TRACKED_COLUMNS,
+  PLACEHOLDER_COLUMNS,
   COLUMNS_VERSION,
   SEED_COLUMNS,
+  seedColumnsSince,
   LOG_TABLE_SCHEMA,
   STAGING_TABLE_SCHEMA,
+  CONTACTS_TABLE_SCHEMA,
+  CONTACTS_STAGING_TABLE_SCHEMA,
+  mapNexusContactRow,
+  buildContactsFinalizeSql,
   clientStatusLabel,
   easternDateString,
   mapNexusClientRow,
@@ -20,7 +26,7 @@ const {
 const CLIENT = {
   id: 3918220,
   name: "Federal Correctional Complex Yazoo City",
-  zipcode_data: { zipcode: "39194", city: "Yazoo City", state_code: "MS" },
+  zipcode_data: { zipcode: "39194", city: "Yazoo City", state_code: "MS", iso_country_code: "US" },
   parent_client: { id: 3917639, name: "Department of Veterans Affairs - ES" },
   primary_division: { id: 899, name: "Federal" },
   org_client_status: 324,
@@ -60,7 +66,19 @@ test("client row uses the deal sheet's client columns and logic", () => {
     PRIMARY_DIVISION: "Federal",
     CLIENT_ADDRESS: "5615 Highpoint Drive, Suite 200",
     CLIENT_CREATED_DATE: "2024-06-12",
+    ADDRESS_LINE_1: "5615 Highpoint Drive",
+    ADDRESS_LINE_2: "Suite 200",
+    CITY: "Yazoo City",
+    ZIPCODE: "39194",
+    COUNTRY: "US",
   });
+});
+
+test("city / zip / country come from zipcode_data, the client's own city / zip only as a fallback", () => {
+  const row = mapNexusClientRow({ ...CLIENT, zipcode_data: null, city: "Neenah", zip: "54956" });
+  assert.equal(row.CITY, "Neenah");
+  assert.equal(row.ZIPCODE, "54956");
+  assert.equal(row.COUNTRY, null);
 });
 
 test("client address drops a blank second line; no address or created date stays blank", () => {
@@ -138,8 +156,8 @@ test("rep names and emails never open a new history row", () => {
   assert.ok(!TRACKED_COLUMNS.includes("SALES_REP_NAME"));
 });
 
-test("history table has the 41 columns; staging carries every tracked column but the derived one", () => {
-  assert.equal(LOG_TABLE_SCHEMA.length, 41);
+test("history table has the 52 columns; staging carries every tracked column but the derived one", () => {
+  assert.equal(LOG_TABLE_SCHEMA.length, 52);
   const history = new Set(LOG_TABLE_SCHEMA.map((c) => c.name));
   const staging = new Set(STAGING_TABLE_SCHEMA.map((c) => c.name));
   for (const col of TRACKED_COLUMNS) {
@@ -147,6 +165,79 @@ test("history table has the 41 columns; staging carries every tracked column but
     if (col !== "PARENT_CLIENT_CREATED_DATE") assert.ok(staging.has(col), col);
   }
   for (const col of SEED_COLUMNS) assert.ok(TRACKED_COLUMNS.includes(col), col);
+  for (const { name } of PLACEHOLDER_COLUMNS) {
+    assert.ok(history.has(name), name);
+    assert.ok(!staging.has(name) && !TRACKED_COLUMNS.includes(name), name);
+  }
+});
+
+test("placeholder columns: blank on a NEW row, carried from the current row on UPDATED / REMOVED", () => {
+  const sql = buildFinalizeSql("2026-12-24", new Map(), "2026-12-24T15:00:00.000Z");
+  for (const { name } of PLACEHOLDER_COLUMNS) {
+    assert.match(sql, new RegExp(`c\\.${name} AS ${name}`));
+    assert.doesNotMatch(sql, new RegExp(`IF\\(s\\.${name} IS DISTINCT FROM`));
+  }
+});
+
+test("seeding picks up every column added after the last seeded version", () => {
+  assert.deepEqual(seedColumnsSince(2), ["ADDRESS_LINE_1", "ADDRESS_LINE_2", "CITY", "ZIPCODE", "COUNTRY"]);
+  assert.ok(seedColumnsSince(1).includes("VMS_NAME") && seedColumnsSince(1).includes("CITY"));
+  assert.deepEqual(seedColumnsSince(COLUMNS_VERSION), []);
+});
+
+test("contact -> name, title, phones, emails, status; Nexus's trailing spaces trimmed", () => {
+  const row = mapNexusContactRow({
+    id: 1731436, client_id: 974455, firstname: "Beth Ann ", lastname: "Turner", full_name: "Beth Ann Turner",
+    client_contact_title_name: "VMS Manager", phone: null, cellphone: "(920) 750-7683", otherphone: "",
+    primary_email: "bturner@Staffency.com", secondary_email: null, is_primary: false, notes: null,
+    org_client_contact_status_id: 46, created_date: "2021-07-01T18:15:53Z", modified_date: "2023-03-23T02:01:36Z",
+  });
+  assert.deepEqual(row, {
+    CLIENT_ID: 974455, CONTACT_ID: 1731436, FULL_NAME: "Beth Ann Turner", FIRST_NAME: "Beth Ann", LAST_NAME: "Turner",
+    TITLE: "VMS Manager", PHONE: null, CELL_PHONE: "(920) 750-7683", OTHER_PHONE: null,
+    PRIMARY_EMAIL: "bturner@Staffency.com", SECONDARY_EMAIL: null, IS_PRIMARY: false,
+    STATUS_ID: 46, STATUS: "Active", NOTES: null,
+    CREATED_DATE: "2021-07-01T18:15:53.000Z", MODIFIED_DATE: "2023-03-23T02:01:36.000Z",
+  });
+  assert.equal(mapNexusContactRow({ id: 1, client_id: 2, firstname: "Jamie ", lastname: "M", org_client_contact_status_id: 99 }).FULL_NAME, "Jamie M");
+  assert.equal(mapNexusContactRow({ id: 1, client_id: 2, org_client_contact_status_id: 99 }).STATUS, "99");
+});
+
+test("contacts table = staged contact columns + SYNC_TIMESTAMP", () => {
+  const table = CONTACTS_TABLE_SCHEMA.map((c) => c.name);
+  const staged = CONTACTS_STAGING_TABLE_SCHEMA.map((c) => c.name);
+  assert.equal(table[table.length - 1], "SYNC_TIMESTAMP");
+  for (const col of table.slice(0, -1)) assert.ok(staged.includes(col), col);
+});
+
+test("contacts replace only clients whose call succeeded, in one transaction", () => {
+  const sql = buildContactsFinalizeSql("2026-12-24", "2026-12-24T17:00:00.000Z");
+  assert.match(sql, /ROW_KIND = 'OK'/);
+  assert.match(sql, /BEGIN TRANSACTION;\s+DELETE FROM [^;]+WHERE CLIENT_ID IN \(SELECT CLIENT_ID FROM ok_clients\);\s+INSERT INTO/);
+  assert.match(sql, /PARTITION BY CLIENT_ID, CONTACT_ID ORDER BY LOADED_AT DESC/);
+  const columns = new Set(CONTACTS_STAGING_TABLE_SCHEMA.map((c) => c.name.toUpperCase()));
+  for (const m of sql.matchAll(/DECLARE\s+(\w+)/g)) assert.ok(!columns.has(m[1].toUpperCase()), m[1]);
+});
+
+test("after the logs are finalized the run fetches contacts, replaces them, then is DONE", async () => {
+  const run = fakeRun({ runDate: "2026-12-24", phase: "FINALIZE", runColumnsVersion: COLUMNS_VERSION, columnsVersion: COLUMNS_VERSION });
+  await runNexusClientLogsSync({ runDate: "2026-12-24", budgetMs: 25 * 60 * 1000 }, run.deps);
+  const finalizeAt = run.sqls.findIndex((q) => q.includes("CREATE TEMP TABLE snap"));
+  const contactsAt = run.sqls.findIndex((q) => q.includes("CREATE TEMP TABLE ok_clients"));
+  assert.ok(finalizeAt >= 0 && contactsAt > finalizeAt);
+  assert.equal(run.state().phase, "DONE");
+  assert.ok(run.state().contactsSummary);
+});
+
+test("a contacts phase out of time stays in CONTACTS and does not replace anything", async () => {
+  let t = 0;
+  const run = fakeRun({ runDate: "2026-12-24", phase: "CONTACTS", contactsCursor: 5, runColumnsVersion: COLUMNS_VERSION, columnsVersion: COLUMNS_VERSION });
+  run.deps.bigquery = { createQueryJob: async ({ query }) => { run.sqls.push(query); return [{ getQueryResults: async () => [[{ CLIENT_ID: 6 }]] }]; } };
+  run.deps.now = () => (t += 30 * 60 * 1000);
+  await runNexusClientLogsSync({ runDate: "2026-12-24", budgetMs: 25 * 60 * 1000 }, run.deps);
+  assert.equal(run.state().phase, "CONTACTS");
+  assert.ok(!run.sqls.some((q) => q.includes("ok_clients")));
+  assert.match(run.sqls[0], /CLIENT_ID > 5/);
 });
 
 test("finalize takes the parent's created date from the parent's own staged client row", () => {

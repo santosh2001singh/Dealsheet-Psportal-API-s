@@ -9,6 +9,14 @@
  * sales reps (id + name + email). Client payment terms are not in the Nexus API (checked 2026-12-23:
  * the offering only carries a client_billing_details id, with no endpoint behind it). Every Nexus
  * client is covered — ACTIVE, PROSPECT, PENDING, INACTIVE, ON HOLD — not only deal-sheet clients.
+ * PLACEHOLDER_COLUMNS (client contract id, classification, industry, client type, invoicing cycle,
+ * payment terms) were asked for on 2026-12-24 but have no Nexus source yet: they stay blank, and a
+ * new version row carries the previous row's value so a later source is not wiped by the diff.
+ *
+ * CLIENT CONTACTS (POC)
+ * nexus_client_contacts holds each client's CURRENT Nexus contacts (/api/client-contacts/), no
+ * history: the CONTACTS phase re-reads them after the logs are finalized and replaces each client's
+ * contacts whose call succeeded. A client whose call failed keeps yesterday's contacts.
  *
  * HISTORY, NOT OVERWRITE
  * A run compares the fresh Nexus snapshot with the table's current rows (IS_CURRENT). A key whose
@@ -36,10 +44,13 @@
  *              its OFFERING rows plus a ROW_KIND=RECOVERED marker. Still-failed clients are left
  *              untouched by the diff — never REMOVED or UPDATED on a bad read.
  *   FINALIZE   resolve rep names/emails, then one SQL script diffs staging against the history table
+ *   CONTACTS   walk client ids again, fetch their contacts -> contacts staging (ROW_KIND=CONTACT, plus
+ *              an OK marker per client whose call succeeded), then replace those clients' rows in
+ *              nexus_client_contacts. Runs after FINALIZE so the logs never wait for the contacts.
  *   DONE       nothing left for this date
  *
- * The 10:00 ET trigger starts the day's run; the 10:30 / 11:00 / 11:30 slots resume it if it is not
- * finished and do nothing once it is. Logically it is one sync per weekday.
+ * The 10:00 ET trigger starts the day's run; the half-hourly slots up to 13:30 resume it if it is
+ * not finished and do nothing once it is. Logically it is one sync per weekday.
  */
 
 const config = require("./config");
@@ -72,10 +83,17 @@ const PHASE = Object.freeze({
   OFFERINGS: "OFFERINGS",
   RETRY: "RETRY",
   FINALIZE: "FINALIZE",
+  CONTACTS: "CONTACTS",
   DONE: "DONE",
 });
 
 const ROW_KIND = Object.freeze({ CLIENT: "CLIENT", OFFERING: "OFFERING", FAILED: "FAILED", RECOVERED: "RECOVERED" });
+
+/** Contacts staging row kinds: a contact, or the marker that a client's contacts call succeeded. */
+const CONTACT_ROW_KIND = Object.freeze({ CONTACT: "CONTACT", OK: "OK", FAILED: "FAILED" });
+
+/** org_client_contact_status ids. Nexus has no endpoint for this master; 46 is what the UI shows as Active. */
+const CONTACT_STATUS_LABELS = Object.freeze({ 46: "Active" });
 
 /** Columns that come from the client record (same names + logic as the deal sheet). */
 const CLIENT_COLUMNS = Object.freeze([
@@ -90,6 +108,11 @@ const CLIENT_COLUMNS = Object.freeze([
   { name: "PRIMARY_DIVISION", type: "STRING" },
   { name: "CLIENT_ADDRESS", type: "STRING" },
   { name: "CLIENT_CREATED_DATE", type: "DATE" },
+  { name: "ADDRESS_LINE_1", type: "STRING" },
+  { name: "ADDRESS_LINE_2", type: "STRING" },
+  { name: "CITY", type: "STRING" },
+  { name: "ZIPCODE", type: "STRING" },
+  { name: "COUNTRY", type: "STRING" },
 ]);
 
 /** Columns that come from the client offering. */
@@ -116,6 +139,23 @@ const DERIVED_COLUMNS = Object.freeze([
 ]);
 
 /**
+ * Asked for on 2026-12-24 with no Nexus source yet (contract id of the client is not in Nexus;
+ * invoicing cycle / payment terms come back blank; classification, industry and the Hospital / LTC /
+ * School type are not Nexus fields). Never tracked or staged: blank on a NEW row, and an UPDATED /
+ * REMOVED row carries the previous row's value. CLIENT_FACILITY_TYPE is the "Client Type" of the
+ * request (Hospital, Nursing Home, LTC, School, University, Others); CLIENT_TYPE already holds the
+ * offering's VMS / Direct type and the ERP API returns it, so it keeps its meaning.
+ */
+const PLACEHOLDER_COLUMNS = Object.freeze([
+  { name: "CLIENT_CONTRACT_ID", type: "STRING" },
+  { name: "CLIENT_CLASSIFICATION", type: "STRING" },
+  { name: "CLIENT_INDUSTRY", type: "STRING" },
+  { name: "CLIENT_FACILITY_TYPE", type: "STRING" },
+  { name: "INVOICING_CYCLE", type: "STRING" },
+  { name: "CLIENT_PAYMENT_TERMS", type: "STRING" },
+]);
+
+/**
  * Column-set version. Columns added after the table already held history start NULL on every
  * current row, so the first finalize that knows them would see "NULL -> value" on every key and
  * open ~170k UPDATED rows that are not Nexus changes. Instead, the first finalize at a new version
@@ -123,18 +163,31 @@ const DERIVED_COLUMNS = Object.freeze([
  * its meaning changed (it held the MSP name; it is now the offering's type of client).
  * The checkpoint remembers the version that was seeded.
  */
-const COLUMNS_VERSION = 2;
-const SEED_COLUMNS = Object.freeze([
-  "CLIENT_ADDRESS",
-  "CLIENT_CREATED_DATE",
-  "PARENT_CLIENT_CREATED_DATE",
-  "VMS_NAME",
-  "MSP_FEE",
-  "CLIENT_START_DATE",
-  "CLIENT_END_DATE",
-  "WORK_WEEK",
-  "LINE_OF_BUSINESS",
-]);
+const COLUMNS_VERSION = 3;
+const SEED_COLUMNS_BY_VERSION = Object.freeze({
+  2: Object.freeze([
+    "CLIENT_ADDRESS",
+    "CLIENT_CREATED_DATE",
+    "PARENT_CLIENT_CREATED_DATE",
+    "VMS_NAME",
+    "MSP_FEE",
+    "CLIENT_START_DATE",
+    "CLIENT_END_DATE",
+    "WORK_WEEK",
+    "LINE_OF_BUSINESS",
+  ]),
+  3: Object.freeze(["ADDRESS_LINE_1", "ADDRESS_LINE_2", "CITY", "ZIPCODE", "COUNTRY"]),
+});
+
+/** Columns to seed when the table was last seeded at `fromVersion`: every later version's. */
+function seedColumnsSince(fromVersion) {
+  return Object.entries(SEED_COLUMNS_BY_VERSION)
+    .filter(([v]) => Number(v) > (Number(fromVersion) || 1))
+    .flatMap(([, cols]) => cols);
+}
+
+/** Every seedable column (all versions). */
+const SEED_COLUMNS = Object.freeze(seedColumnsSince(1));
 
 /** Offering rep id column -> the prefix of its _NAME / _EMAIL columns. */
 const REP_ID_COLUMNS = Object.freeze({
@@ -192,6 +245,13 @@ const LOG_TABLE_SCHEMA = Object.freeze([
   { name: "CLIENT_START_DATE", type: "DATE" },
   { name: "CLIENT_END_DATE", type: "DATE" },
   { name: "WORK_WEEK", type: "STRING" },
+  // Added 2026-12-24.
+  { name: "ADDRESS_LINE_1", type: "STRING" },
+  { name: "ADDRESS_LINE_2", type: "STRING" },
+  { name: "CITY", type: "STRING" },
+  { name: "ZIPCODE", type: "STRING" },
+  { name: "COUNTRY", type: "STRING" },
+  ...PLACEHOLDER_COLUMNS,
 ]);
 
 /** Staging table: one day's raw snapshot, between invocations. */
@@ -206,12 +266,50 @@ const STAGING_TABLE_SCHEMA = Object.freeze([
   { name: "ERROR", type: "STRING" },
 ]);
 
+/** A contact as the CONTACTS phase stages it (and nexus_client_contacts stores it, + SYNC_TIMESTAMP). */
+const CONTACT_COLUMNS = Object.freeze([
+  { name: "CLIENT_ID", type: "INT64", mode: "REQUIRED" },
+  { name: "CONTACT_ID", type: "INT64" },
+  { name: "FULL_NAME", type: "STRING" },
+  { name: "FIRST_NAME", type: "STRING" },
+  { name: "LAST_NAME", type: "STRING" },
+  { name: "TITLE", type: "STRING" },
+  { name: "PHONE", type: "STRING" },
+  { name: "CELL_PHONE", type: "STRING" },
+  { name: "OTHER_PHONE", type: "STRING" },
+  { name: "PRIMARY_EMAIL", type: "STRING" },
+  { name: "SECONDARY_EMAIL", type: "STRING" },
+  { name: "IS_PRIMARY", type: "BOOL" },
+  { name: "STATUS_ID", type: "INT64" },
+  { name: "STATUS", type: "STRING" },
+  { name: "NOTES", type: "STRING" },
+  { name: "CREATED_DATE", type: "TIMESTAMP" },
+  { name: "MODIFIED_DATE", type: "TIMESTAMP" },
+]);
+
+/** nexus_client_contacts: each client's current contacts. */
+const CONTACTS_TABLE_SCHEMA = Object.freeze([
+  ...CONTACT_COLUMNS,
+  { name: "SYNC_TIMESTAMP", type: "TIMESTAMP" },
+]);
+
+const CONTACTS_STAGING_TABLE_SCHEMA = Object.freeze([
+  { name: "RUN_DATE", type: "DATE", mode: "REQUIRED" },
+  { name: "ROW_KIND", type: "STRING", mode: "REQUIRED" },
+  { name: "LOADED_AT", type: "TIMESTAMP" },
+  ...CONTACT_COLUMNS,
+  { name: "ERROR", type: "STRING" },
+]);
+
 function settings() {
   const s = config.nexusClientLogs || {};
   return {
     datasetId: s.datasetId || config.datasetId,
     tableId: s.tableId || "nexus_client_logs",
     stagingTableId: s.stagingTableId || "nexus_client_logs_staging",
+    contactsTableId: s.contactsTableId || "nexus_client_contacts",
+    contactsStagingTableId: s.contactsStagingTableId || "nexus_client_contacts_staging",
+    contactsFinalizeReserveMs: s.contactsFinalizeReserveMs || 3 * 60 * 1000,
     checkpointKey: s.checkpointKey || "nexus-client-logs",
     clientsPerPage: s.clientsPerPage || 1000,
     concurrency: s.concurrency || 15,
@@ -262,6 +360,14 @@ function toDecimalOrNull(v) {
   return s;
 }
 
+/** Nexus timestamp -> ISO string BigQuery loads as TIMESTAMP; anything unparseable -> null. */
+function toTimestampOrNull(v) {
+  const s = toStrOrNull(v);
+  if (!s) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
 /** address_1 + address_2 in one line; blank parts dropped. */
 function joinAddress(client) {
   const parts = [client?.address_1, client?.address_2].map(toStrOrNull).filter(Boolean);
@@ -303,6 +409,12 @@ function mapNexusClientRow(client) {
     PRIMARY_DIVISION: toStrOrNull(client?.primary_division?.name),
     CLIENT_ADDRESS: joinAddress(client),
     CLIENT_CREATED_DATE: toDateOrNull(client?.created_date),
+    ADDRESS_LINE_1: toStrOrNull(client?.address_1),
+    ADDRESS_LINE_2: toStrOrNull(client?.address_2),
+    // Same source as CITY_ZIPCODE (zipcode_data); the client's own city / zip are almost always blank.
+    CITY: toStrOrNull(client?.zipcode_data?.city) ?? toStrOrNull(client?.city),
+    ZIPCODE: toStrOrNull(client?.zipcode_data?.zipcode) ?? toStrOrNull(client?.zip),
+    COUNTRY: toStrOrNull(client?.zipcode_data?.iso_country_code),
   };
 }
 
@@ -331,6 +443,33 @@ function mapNexusOfferingRow(offering) {
     CLIENT_START_DATE: toDateOrNull(offering?.contract_date),
     CLIENT_END_DATE: toDateOrNull(offering?.contract_expiration_date),
     WORK_WEEK: toStrOrNull(offering?.work_week),
+  };
+}
+
+/** Nexus client contact -> CONTACT_COLUMNS. */
+function mapNexusContactRow(contact) {
+  const statusId = toIntOrNull(contact?.org_client_contact_status_id);
+  const fullName = toStrOrNull(contact?.full_name)
+    || [contact?.firstname, contact?.lastname].map(toStrOrNull).filter(Boolean).join(" ")
+    || null;
+  return {
+    CLIENT_ID: toIntOrNull(contact?.client_id),
+    CONTACT_ID: toIntOrNull(contact?.id),
+    FULL_NAME: fullName,
+    FIRST_NAME: toStrOrNull(contact?.firstname),
+    LAST_NAME: toStrOrNull(contact?.lastname),
+    TITLE: toStrOrNull(contact?.client_contact_title_name),
+    PHONE: toStrOrNull(contact?.phone),
+    CELL_PHONE: toStrOrNull(contact?.cellphone),
+    OTHER_PHONE: toStrOrNull(contact?.otherphone),
+    PRIMARY_EMAIL: toStrOrNull(contact?.primary_email),
+    SECONDARY_EMAIL: toStrOrNull(contact?.secondary_email),
+    IS_PRIMARY: contact?.is_primary === true,
+    STATUS_ID: statusId,
+    STATUS: statusId == null ? null : CONTACT_STATUS_LABELS[statusId] || String(statusId),
+    NOTES: toStrOrNull(contact?.notes),
+    CREATED_DATE: toTimestampOrNull(contact?.created_date),
+    MODIFIED_DATE: toTimestampOrNull(contact?.modified_date),
   };
 }
 
@@ -382,9 +521,9 @@ async function query(sql, deps = {}) {
   return rows;
 }
 
-function stagingRow(runDate, kind, loadedAt, fields) {
+function stagingRow(runDate, kind, loadedAt, fields, schema = STAGING_TABLE_SCHEMA) {
   const row = { RUN_DATE: runDate, ROW_KIND: kind, LOADED_AT: loadedAt };
-  for (const col of STAGING_TABLE_SCHEMA) {
+  for (const col of schema) {
     if (row[col.name] !== undefined) continue;
     row[col.name] = fields[col.name] ?? null;
   }
@@ -467,8 +606,8 @@ async function fetchMany(urls, deps = {}) {
   return out;
 }
 
-/** Every offering of one client, following `next` in the rare case it spills past one page. */
-async function fetchRemainingOfferingPages(firstJson, deps = {}) {
+/** Every item of one client's list (offerings, contacts), following `next` past the first page. */
+async function fetchRemainingPages(firstJson, deps = {}) {
   const items = [...itemsOf(firstJson)];
   let next = firstJson?.next || null;
   const getOne = deps.nexusGetJsonWithRetry || nexusGetJsonWithRetry;
@@ -582,7 +721,7 @@ async function runOfferingsPhase(runDate, cursor, deadlineMs, deps = {}) {
       let items = null;
       if (r.ok) {
         try {
-          items = await fetchRemainingOfferingPages(r.json, deps);
+          items = await fetchRemainingPages(r.json, deps);
         } catch (e) {
           r.ok = false;
           r.error = e;
@@ -660,7 +799,7 @@ async function runRetryPhase(runDate, cursor, deadlineMs, deps = {}) {
     const loadedAt = new Date().toISOString();
     try {
       const first = await getWithRetry(url, await getToken(), s.retryMaxAttempts);
-      const items = await fetchRemainingOfferingPages(first, deps);
+      const items = await fetchRemainingPages(first, deps);
       for (const o of items) {
         const mapped = mapNexusOfferingRow(o);
         if (mapped.OFFERING_ROW_ID == null) continue;
@@ -825,6 +964,7 @@ SELECT * FROM ${logTable} WHERE IS_CURRENT;
 CREATE TEMP TABLE changes AS
 SELECT
   s.*,
+  ${PLACEHOLDER_COLUMNS.map((c) => `c.${c.name} AS ${c.name}`).join(",\n  ")},
   CASE
     WHEN c.CLIENT_ID IS NULL THEN 'NEW'
     WHEN c.ACTIVITY_TYPE = 'REMOVED' THEN 'RESTORED'
@@ -891,6 +1031,132 @@ async function runFinalizePhase(runDate, deps = {}, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Client contacts (POC)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * CONTACTS: every client of today's CLIENT staging rows, ascending from `cursor`, a chunk at a time.
+ * A client whose call succeeded gets its contacts (deleted ones left out) plus an OK marker, even
+ * with no contact, so the replace below also clears contacts Nexus no longer has. A failed client
+ * gets a FAILED row and keeps its stored contacts.
+ */
+async function runContactsPhase(runDate, cursor, deadlineMs, deps = {}) {
+  const s = settings();
+  const base = config.nexus.baseUrl;
+  const now = deps.now || Date.now;
+  const ids = (await query(
+    `SELECT DISTINCT CLIENT_ID FROM ${fqn(s.datasetId, s.stagingTableId)}
+     WHERE RUN_DATE = DATE '${runDate}' AND ROW_KIND = '${ROW_KIND.CLIENT}' AND CLIENT_ID > ${Number(cursor) || 0}
+     ORDER BY CLIENT_ID`,
+    deps
+  )).map((r) => Number(r.CLIENT_ID));
+
+  let done = 0;
+  let contactRows = 0;
+  let failedClients = 0;
+  let lastId = Number(cursor) || 0;
+  const pace = newPace();
+  const schema = CONTACTS_STAGING_TABLE_SCHEMA;
+  for (let i = 0; i < ids.length; i += s.clientsPerChunk) {
+    if (now() >= deadlineMs) {
+      logLine(`${LOG_PREFIX} CONTACTS: time budget reached; resume after client ${lastId} (${ids.length - i} left)`);
+      return { cursor: lastId, complete: false, clientsDone: done, contactRows, failedClients, throttles: pace.throttles };
+    }
+    const chunk = ids.slice(i, i + s.clientsPerChunk);
+    const loadedAt = new Date().toISOString();
+    const urls = chunk.map((id) => buildUrl(`${base}/api/client-contacts/`, { client_id: id, per_page: 100 }));
+    const results = await fetchMany(urls, { ...deps, pace });
+    const rows = [];
+    for (let j = 0; j < chunk.length; j++) {
+      const clientId = chunk[j];
+      const r = results[j];
+      let items = null;
+      if (r.ok) {
+        try {
+          items = await fetchRemainingPages(r.json, deps);
+        } catch (e) {
+          r.ok = false;
+          r.error = e;
+        }
+      }
+      if (!r.ok) {
+        failedClients++;
+        rows.push(stagingRow(runDate, CONTACT_ROW_KIND.FAILED, loadedAt, {
+          CLIENT_ID: clientId,
+          ERROR: String(r.error?.message || r.error).slice(0, 300),
+        }, schema));
+        continue;
+      }
+      for (const c of items) {
+        if (c?.is_deleted === true) continue;
+        const mapped = mapNexusContactRow(c);
+        if (mapped.CONTACT_ID == null) continue;
+        rows.push(stagingRow(runDate, CONTACT_ROW_KIND.CONTACT, loadedAt, { ...mapped, CLIENT_ID: clientId }, schema));
+        contactRows++;
+      }
+      rows.push(stagingRow(runDate, CONTACT_ROW_KIND.OK, loadedAt, { CLIENT_ID: clientId }, schema));
+    }
+    await loadRows(rows, s.contactsStagingTableId, deps);
+    done += chunk.length;
+    lastId = chunk[chunk.length - 1];
+    if (deps.onChunk) await deps.onChunk(lastId);
+    logLine(`${LOG_PREFIX} CONTACTS: clients ${done}/${ids.length} contactRows=${contactRows} failedClients=${failedClients} throttles=${pace.throttles} concurrency=${pace.concurrency} cursor=${lastId}`);
+  }
+  return { cursor: lastId, complete: true, clientsDone: done, contactRows, failedClients, throttles: pace.throttles };
+}
+
+/**
+ * Replace the stored contacts of every client whose contacts call succeeded today (an OK marker),
+ * in one transaction. Clients without one (failed, or not in today's list) keep what they had.
+ * A chunk staged twice (a crash before its checkpoint) is deduplicated per contact.
+ */
+function buildContactsFinalizeSql(runDate, syncTimestampIso) {
+  const s = settings();
+  const table = fqn(s.datasetId, s.contactsTableId);
+  const staging = fqn(s.datasetId, s.contactsStagingTableId);
+  const cols = CONTACT_COLUMNS.map((c) => c.name);
+  return `
+DECLARE v_run_date DATE DEFAULT DATE '${runDate}';
+DECLARE v_sync_ts TIMESTAMP DEFAULT TIMESTAMP '${syncTimestampIso}';
+
+CREATE TEMP TABLE ok_clients AS
+SELECT DISTINCT CLIENT_ID FROM ${staging}
+WHERE RUN_DATE = v_run_date AND ROW_KIND = '${CONTACT_ROW_KIND.OK}';
+
+CREATE TEMP TABLE fresh AS
+SELECT ${cols.join(", ")}
+FROM ${staging}
+WHERE RUN_DATE = v_run_date
+  AND ROW_KIND = '${CONTACT_ROW_KIND.CONTACT}'
+  AND CLIENT_ID IN (SELECT CLIENT_ID FROM ok_clients)
+QUALIFY ROW_NUMBER() OVER (PARTITION BY CLIENT_ID, CONTACT_ID ORDER BY LOADED_AT DESC) = 1;
+
+BEGIN TRANSACTION;
+
+DELETE FROM ${table} WHERE CLIENT_ID IN (SELECT CLIENT_ID FROM ok_clients);
+
+INSERT INTO ${table} (${[...cols, "SYNC_TIMESTAMP"].join(", ")})
+SELECT ${cols.join(", ")}, v_sync_ts FROM fresh;
+
+COMMIT TRANSACTION;
+
+SELECT
+  (SELECT COUNT(*) FROM ok_clients) AS replaced_clients,
+  (SELECT COUNT(*) FROM fresh) AS contact_rows,
+  (SELECT COUNT(DISTINCT CLIENT_ID) FROM ${staging}
+     WHERE RUN_DATE = v_run_date AND ROW_KIND = '${CONTACT_ROW_KIND.FAILED}'
+       AND CLIENT_ID NOT IN (SELECT CLIENT_ID FROM ok_clients)) AS failed_clients;
+`;
+}
+
+async function runContactsFinalize(runDate, deps = {}) {
+  const rows = await query(buildContactsFinalizeSql(runDate, new Date().toISOString()), deps);
+  const summary = rows?.[0] || {};
+  logLine(`${LOG_PREFIX} CONTACTS FINALIZE: ${JSON.stringify(summary)}`);
+  return summary;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Orchestration
 // ---------------------------------------------------------------------------------------------
 
@@ -945,12 +1211,14 @@ async function runNexusClientLogsSync(opts = {}, deps = {}) {
       return { runDate, skipped: true };
     }
     logLine(`${LOG_PREFIX} starting new run for ${runDate}`);
-    await query(
-      `DELETE FROM ${fqn(s.datasetId, s.stagingTableId)}
-       WHERE RUN_DATE = DATE '${runDate}'
-          OR RUN_DATE < DATE_SUB(DATE '${runDate}', INTERVAL ${Number(s.stagingKeepDays)} DAY)`,
-      deps
-    );
+    for (const stagingTableId of [s.stagingTableId, s.contactsStagingTableId]) {
+      await query(
+        `DELETE FROM ${fqn(s.datasetId, stagingTableId)}
+         WHERE RUN_DATE = DATE '${runDate}'
+            OR RUN_DATE < DATE_SUB(DATE '${runDate}', INTERVAL ${Number(s.stagingKeepDays)} DAY)`,
+        deps
+      );
+    }
     state = await writeCheckpoint({
       runDate,
       phase: PHASE.CLIENTS,
@@ -1013,14 +1281,36 @@ async function runNexusClientLogsSync(opts = {}, deps = {}) {
       logLine(`${LOG_PREFIX} not enough time left to finalize safely; next slot will do it`);
       return { ...result, phase: state.phase, finished: false };
     }
-    const seed = (state.columnsVersion || 1) < COLUMNS_VERSION;
-    result.finalize = await runFinalizePhase(runDate, deps, { seedColumns: seed ? SEED_COLUMNS : [] });
+    result.finalize = await runFinalizePhase(runDate, deps, { seedColumns: seedColumnsSince(state.columnsVersion || 1) });
+    state = await writeCheckpoint({
+      ...state,
+      phase: PHASE.CONTACTS,
+      contactsCursor: 0,
+      logsFinishedAt: new Date().toISOString(),
+      summary: result.finalize,
+      columnsVersion: COLUMNS_VERSION,
+    }, deps);
+  }
+
+  if (state.phase === PHASE.CONTACTS) {
+    let checkpointState = state;
+    const contacts = await runContactsPhase(runDate, state.contactsCursor || 0, deadlineMs - s.contactsFinalizeReserveMs, {
+      ...deps,
+      onChunk: async (lastId) => {
+        checkpointState = await writeCheckpoint({ ...checkpointState, contactsCursor: lastId }, deps);
+      },
+    });
+    result.contacts = contacts;
+    state = await writeCheckpoint({ ...checkpointState, contactsCursor: contacts.cursor }, deps);
+    if (!contacts.complete) {
+      return { ...result, phase: state.phase, finished: false };
+    }
+    result.contactsFinalize = await runContactsFinalize(runDate, deps);
     state = await writeCheckpoint({
       ...state,
       phase: PHASE.DONE,
       finishedAt: new Date().toISOString(),
-      summary: result.finalize,
-      columnsVersion: COLUMNS_VERSION,
+      contactsSummary: result.contactsFinalize,
     }, deps);
   }
 
@@ -1031,19 +1321,28 @@ async function runNexusClientLogsSync(opts = {}, deps = {}) {
 
 module.exports = {
   CLIENT_STATUS_LABELS,
+  CONTACT_STATUS_LABELS,
   PHASE,
   ROW_KIND,
+  CONTACT_ROW_KIND,
   TRACKED_COLUMNS,
+  PLACEHOLDER_COLUMNS,
   COLUMNS_VERSION,
   SEED_COLUMNS,
+  SEED_COLUMNS_BY_VERSION,
+  seedColumnsSince,
   LOG_TABLE_SCHEMA,
   STAGING_TABLE_SCHEMA,
+  CONTACTS_TABLE_SCHEMA,
+  CONTACTS_STAGING_TABLE_SCHEMA,
   easternDateString,
   clientStatusLabel,
   mapNexusClientRow,
   mapNexusOfferingRow,
+  mapNexusContactRow,
   mapNexusUser,
   buildFinalizeSql,
+  buildContactsFinalizeSql,
   fetchMany,
   runNexusClientLogsSync,
 };
